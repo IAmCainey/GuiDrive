@@ -36,16 +36,20 @@ Drive appears at `~/GoogleDrive` in every file manager, editor and terminal.
 
 ### Option 1: ready-made package (easiest)
 
-Download and install the latest release in one step. Pacman fetches all the
+Download the latest release, then install it. Pacman fetches all the
 dependencies from the official repos:
 
 ```sh
-sudo pacman -U https://github.com/IAmCainey/GuiDrive/releases/download/v0.3.3/guidrive-0.3.3-1-any.pkg.tar.zst
+curl -LO https://github.com/IAmCainey/GuiDrive/releases/download/v0.3.3/guidrive-0.3.3-1-any.pkg.tar.zst
+sudo pacman -U guidrive-0.3.3-1-any.pkg.tar.zst
 ```
 
 Then open **GuiDrive** from your app menu. New versions are published on the
 [Releases page](https://github.com/IAmCainey/GuiDrive/releases). Install them the
-same way, using the new file's link.
+same way, using the new file's name.
+
+> Use the two steps above rather than `pacman -U <url>`. Given a URL, pacman also
+> looks for a signature file, which GuiDrive releases don't have, and reports a 404 error.
 
 ### Option 2: build the package yourself
 
