@@ -25,6 +25,8 @@ class FakeDrive:
         self.upload_calls: list[str] = []
         self.change_log: list[dict] = []
         self.drives: dict[str, dict] = {}
+        self.deleted: list[str] = []
+        self.upload_delay = 0.0
         self.online = True
         self.last_offline = 0.0
         self.offline = False
@@ -97,11 +99,23 @@ class FakeDrive:
                 raise NotFound(fid, 404)
             return dict(self.files[fid])
 
-    def list_children(self, folder_id):
+    def list_children(self, folder_id, trashed=False):
         self._net()
         with self.lock:
             return [dict(m) for m in self.files.values()
-                    if folder_id in m.get("parents", []) and not m["trashed"]]
+                    if folder_id in m.get("parents", []) and m["trashed"] == trashed]
+
+    def list_trash(self):
+        self._net()
+        with self.lock:
+            return [dict(m) for m in self.files.values()
+                    if m["trashed"] and m.get("explicitlyTrashed")]
+
+    def _descendants(self, fid):
+        for m in list(self.files.values()):
+            if fid in m.get("parents", []):
+                yield m
+                yield from self._descendants(m["id"])
 
     def list_shared_with_me(self):
         with self.lock:
@@ -122,13 +136,20 @@ class FakeDrive:
     def create_folder(self, name, parent_id):
         return self.create(name, parent_id, FOLDER_MIME)
 
-    def update(self, fid, *, name=None, add_parent=None, remove_parent=None, modified_ns=None):
+    def update(self, fid, *, name=None, add_parent=None, remove_parent=None, modified_ns=None,
+               trashed=None):
         with self.lock:
             m = self.files[fid]
+            if trashed is False:
+                m["trashed"] = m["explicitlyTrashed"] = False
+                for d in self._descendants(fid):
+                    if not d.get("explicitlyTrashed"):
+                        d["trashed"] = False
             if name is not None:
                 m["name"] = name
             if remove_parent:
-                m["parents"].remove(remove_parent)
+                for p in remove_parent.split(","):
+                    m["parents"].remove(p)
             if add_parent:
                 m["parents"].append(add_parent)
             if modified_ns is not None:
@@ -137,7 +158,17 @@ class FakeDrive:
 
     def trash(self, fid):
         with self.lock:
-            self.files[fid]["trashed"] = True
+            self.files[fid]["trashed"] = self.files[fid]["explicitlyTrashed"] = True
+            for d in self._descendants(fid):
+                d["trashed"] = True
+
+    def delete(self, fid):
+        with self.lock:
+            for d in list(self._descendants(fid)):
+                self.files.pop(d["id"], None)
+            self.files.pop(fid, None)
+            self.content.pop(fid, None)
+            self.deleted.append(fid)
 
     def download_range(self, fid, start, end):
         self._net()
@@ -145,9 +176,15 @@ class FakeDrive:
             self.download_calls.append((fid, start, end))
             return self.content[fid][start:end + 1]
 
-    def upload(self, fid, path, modified_ns=None):
+    def upload(self, fid, path, modified_ns=None, progress=None):
         with open(path, "rb") as f:
             data = f.read()
+        if progress:
+            step = max(1, len(data) // 4)
+            for sent in range(0, len(data), step):
+                progress(sent, len(data))
+                time.sleep(self.upload_delay)
+            progress(len(data), len(data))
         with self.lock:
             self.upload_calls.append(fid)
             self._set_content(fid, data)

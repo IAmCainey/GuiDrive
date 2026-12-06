@@ -20,10 +20,10 @@ UPLOAD_API = "https://www.googleapis.com/upload/drive/v3"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 SHORTCUT_MIME = "application/vnd.google-apps.shortcut"
 GOOGLE_APPS_PREFIX = "application/vnd.google-apps."
-FILE_FIELDS = ("id,name,mimeType,size,modifiedTime,createdTime,parents,trashed,"
+FILE_FIELDS = ("id,name,mimeType,size,modifiedTime,createdTime,parents,trashed,explicitlyTrashed,"
                "md5Checksum,headRevisionId,webViewLink,capabilities(canEdit),"
                "shortcutDetails(targetId,targetMimeType)")
-UPLOAD_CHUNK = 16 * 1024 * 1024  # must be a multiple of 256 KiB
+UPLOAD_CHUNK = 8 * 1024 * 1024  # must be a multiple of 256 KiB; also the progress step
 
 
 class DriveError(Exception):
@@ -81,7 +81,7 @@ class DriveClient:
         s = getattr(self._local, "session", None)
         if s is None:
             s = self._local.session = requests.Session()
-            s.headers["User-Agent"] = "GuiDrive/0.3 (+https://github.com/IAmCainey/GuiDrive)"
+            s.headers["User-Agent"] = "GuiDrive/0.4 (+https://github.com/IAmCainey/GuiDrive)"
         return s
 
     def request(self, method: str, url: str, *, ok=(200,), retries: int = 6,
@@ -160,8 +160,14 @@ class DriveClient:
         return self.request("GET", f"{API}/files/{file_id}", params={
             "fields": FILE_FIELDS, "supportsAllDrives": "true"}).json()
 
-    def list_children(self, folder_id: str) -> list[dict]:
-        return self._list_files(f"'{folder_id}' in parents and trashed = false", corpora="allDrives")
+    def list_children(self, folder_id: str, trashed: bool = False) -> list[dict]:
+        state = "true" if trashed else "false"
+        return self._list_files(f"'{folder_id}' in parents and trashed = {state}", corpora="allDrives")
+
+    def list_trash(self) -> list[dict]:
+        """Items the user put in the trash (not the contents of trashed folders)."""
+        items = self._list_files("trashed = true and 'me' in owners", corpora="user")
+        return [m for m in items if m.get("explicitlyTrashed", True)]
 
     def list_shared_with_me(self) -> list[dict]:
         return self._list_files("sharedWithMe = true and trashed = false", corpora="user")
@@ -206,18 +212,26 @@ class DriveClient:
         return self.create(name, parent_id, FOLDER_MIME)
 
     def update(self, file_id: str, *, name: str | None = None, add_parent: str | None = None,
-               remove_parent: str | None = None, modified_ns: int | None = None) -> dict:
+               remove_parent: str | None = None, modified_ns: int | None = None,
+               trashed: bool | None = None) -> dict:
         meta: dict = {}
         if name is not None:
             meta["name"] = name
         if modified_ns is not None:
             meta["modifiedTime"] = format_time_ns(modified_ns)
+        if trashed is not None:
+            meta["trashed"] = trashed
         params = {"fields": FILE_FIELDS, "supportsAllDrives": "true"}
         if add_parent:
             params["addParents"] = add_parent
         if remove_parent:
             params["removeParents"] = remove_parent
         return self.request("PATCH", f"{API}/files/{file_id}", json=meta, params=params).json()
+
+    def delete(self, file_id: str) -> None:
+        """Delete permanently (skipping the trash)."""
+        self.request("DELETE", f"{API}/files/{file_id}", ok=(200, 204),
+                     params={"supportsAllDrives": "true"})
 
     def trash(self, file_id: str) -> None:
         self.request("PATCH", f"{API}/files/{file_id}", json={"trashed": True},
@@ -241,8 +255,11 @@ class DriveClient:
         return self.request("GET", f"{API}/files/{file_id}/export",
                             params={"mimeType": mime_type}).content
 
-    def upload(self, file_id: str, path: str, modified_ns: int | None = None) -> dict:
-        """Replace a file's content with the local file at `path` (resumable upload)."""
+    def upload(self, file_id: str, path: str, modified_ns: int | None = None,
+               progress=None) -> dict:
+        """Replace a file's content with the local file at `path` (resumable upload).
+
+        `progress(sent_bytes, total_bytes)` is called as chunks are acknowledged."""
         size = os.path.getsize(path)
         meta: dict = {}
         if modified_ns is not None:
@@ -265,10 +282,14 @@ class DriveClient:
                 r = self.request("PUT", session_url, ok=(200, 201, 308), data=chunk,
                                  headers={"Content-Range": f"bytes {offset}-{end}/{size}"})
                 if r.status_code in (200, 201):
+                    if progress:
+                        progress(size, size)
                     return r.json()
                 # 308: continue from what the server says it has
                 rng = r.headers.get("Range")
                 offset = int(rng.rsplit("-", 1)[1]) + 1 if rng else 0
+                if progress:
+                    progress(offset, size)
 
     # -- change feed ---------------------------------------------------------
 

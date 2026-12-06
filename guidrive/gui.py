@@ -208,13 +208,17 @@ class MainWindow(Adw.ApplicationWindow):
         drive.add(self.open_row)
 
         self.status_row = Adw.ActionRow(title="Status")
-        self.status_icon = Gtk.Image(icon_name="emblem-ok-symbolic")
+        self.status_icon = Gtk.Image(pixel_size=24)
+        self._set_status_icon("idle")
         self.status_row.add_prefix(self.status_icon)
         log_button = Gtk.Button(icon_name="text-x-generic-symbolic", valign=Gtk.Align.CENTER,
                                 tooltip_text="Open log file", css_classes=["flat"])
         log_button.connect("clicked", lambda *_: self._launch_uri(
             Gio.File.new_for_path(str(LOG_FILE)).get_uri()))
         self.status_row.add_suffix(log_button)
+        self.status_progress = Gtk.ProgressBar(valign=Gtk.Align.CENTER, width_request=120,
+                                               visible=False)
+        self.status_row.add_suffix(self.status_progress)
         drive.add(self.status_row)
         page.add(drive)
 
@@ -240,7 +244,30 @@ class MainWindow(Adw.ApplicationWindow):
             active=bool(self.cfg.get("tray_icon", True)))
         self.tray_row.connect("notify::active", self._on_tray_changed)
         files.add(self.tray_row)
+        self.trash_row = Adw.SwitchRow(
+            title="Show Trash folder",
+            subtitle="Move items out of it to restore them; deleting inside it is permanent",
+            active=bool(self.cfg.get("show_trash", True)))
+        self.trash_row.connect("notify::active", self._on_show_trash_changed)
+        files.add(self.trash_row)
         page.add(files)
+
+        self.offline_group = Adw.PreferencesGroup(
+            title="Keep offline",
+            description="Folders whose files are always downloaded, so they open "
+                        "instantly and work without internet.")
+        add_button = Gtk.Button(icon_name="list-add-symbolic", valign=Gtk.Align.CENTER,
+                                tooltip_text="Add a folder", css_classes=["flat"])
+        add_button.connect("clicked", self._on_add_offline_folder)
+        self.offline_group.set_header_suffix(add_button)
+        self.offline_rows: dict[str, Adw.ActionRow] = {}
+        self.offline_empty_row = Adw.ActionRow(
+            title="No folders yet",
+            subtitle="Connect, then use + to choose a folder in your Drive")
+        self.offline_empty_row.add_css_class("dim-label")
+        self.offline_group.add(self.offline_empty_row)
+        page.add(self.offline_group)
+        self._rebuild_offline_rows()
 
         cache = Adw.PreferencesGroup(
             title="Offline cache",
@@ -446,11 +473,14 @@ class MainWindow(Adw.ApplicationWindow):
                      if time.time() - c.get("time", 0) < 24 * 3600]
         if state == "idle" and conflicts:
             state, text = "conflict", f"Saved a conflicted copy of {conflicts[-1]['name']}"
-        icon = {"idle": "emblem-ok-symbolic", "sync": "emblem-synchronizing-symbolic",
-                "offline": "network-offline-symbolic", "error": "dialog-warning-symbolic",
-                "conflict": "dialog-information-symbolic"}[state]
-        self.status_icon.set_from_icon_name(icon)
+        self._set_status_icon("idle" if state == "conflict" else state)
         self.status_row.set_subtitle(GLib.markup_escape_text(text))
+        sent, total = status.get("upload_sent", 0), status.get("upload_total", 0)
+        uploading = bool(status.get("uploading")) and total >= 1_000_000
+        self.status_progress.set_visible(uploading)
+        if uploading:
+            self.status_progress.set_fraction(min(1.0, sent / total))
+        self._update_offline_rows(status.get("pins", []))
 
     def _on_docs_mode_changed(self, row, _pspec) -> None:
         self.cfg["google_docs"] = DOCS_MODES[row.get_selected()][0]
@@ -459,6 +489,104 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _on_show_shared_changed(self, row, _pspec) -> None:
         self.cfg["show_shared"] = row.get_active()
+        self.cfg.save()
+        self._suggest_reconnect()
+
+    def _set_status_icon(self, state: str) -> None:
+        """Use the same cloud icons as the tray, so the app and tray always match."""
+        if getattr(self, "_status_icon_state", None) == state:
+            return
+        self._status_icon_state = state
+        from gi.repository import Gdk
+        from .tray import ICON_DIR
+        try:
+            texture = Gdk.Texture.new_from_filename(str(ICON_DIR / f"tray-{state}.svg"))
+            self.status_icon.set_from_paintable(texture)
+        except GLib.Error:
+            self.status_icon.set_from_icon_name("folder-remote-symbolic")
+
+    # -- keep offline --------------------------------------------------------
+
+    def _offline_folders(self) -> list[str]:
+        return list(self.cfg.get("offline_folders", []))
+
+    def _rebuild_offline_rows(self) -> None:
+        for row in self.offline_rows.values():
+            self.offline_group.remove(row)
+        self.offline_rows = {}
+        folders = self._offline_folders()
+        self.offline_empty_row.set_visible(not folders)
+        for path in folders:
+            row = Adw.ActionRow(title=GLib.markup_escape_text(path),
+                                subtitle="Waiting for connection")
+            row.add_prefix(Gtk.Image(icon_name="folder-symbolic"))
+            remove = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
+                                tooltip_text="Stop keeping offline", css_classes=["flat"])
+            remove.connect("clicked", self._on_remove_offline_folder, path)
+            row.add_suffix(remove)
+            self.offline_group.add(row)
+            self.offline_rows[path] = row
+
+    def _update_offline_rows(self, pins: list[dict]) -> None:
+        from .tray import human_bytes
+        by_path = {p["path"]: p for p in pins}
+        for path, row in self.offline_rows.items():
+            info = by_path.get(path)
+            if not self._mounted():
+                text = "Available when connected"
+            elif info is None:
+                text = "Checking…"
+            elif info.get("error"):
+                text = "Folder not found" if info["error"] == "Not found" else "Waiting for internet"
+            elif info["cached"] < info["files"]:
+                text = f"Downloading… {info['cached']} of {info['files']} files"
+            else:
+                text = (f"Available offline · {info['files']} files · "
+                        f"{human_bytes(info.get('bytes', 0))}")
+            row.set_subtitle(GLib.markup_escape_text(text))
+
+    def _on_add_offline_folder(self, _button) -> None:
+        mp = self.cfg.mount_point
+        if not self._mounted():
+            self.toast("Connect Google Drive first, then choose a folder in it.")
+            return
+        dialog = Gtk.FileDialog(title="Choose a folder to keep offline", modal=True)
+        dialog.set_initial_folder(Gio.File.new_for_path(str(mp)))
+        dialog.select_folder(self, None, self._on_offline_folder_chosen)
+
+    def _on_offline_folder_chosen(self, dialog, result) -> None:
+        try:
+            folder = dialog.select_folder_finish(result)
+        except GLib.Error:
+            return
+        path = Path(folder.get_path() or "") if folder else None
+        mp = self.cfg.mount_point
+        try:
+            rel = path.resolve().relative_to(mp.resolve()).as_posix() if path else ""
+        except ValueError:
+            rel = ""
+        if not rel or rel == ".":
+            self.toast("Choose a folder inside your Google Drive folder (not the whole Drive).")
+            return
+        if rel.split("/")[0] == "Trash":
+            self.toast("Folders in the Trash can’t be kept offline.")
+            return
+        folders = self._offline_folders()
+        if rel in folders:
+            return
+        self.cfg["offline_folders"] = folders + [rel]
+        self.cfg.save()
+        self._rebuild_offline_rows()
+        self.toast(f"“{rel}” will be kept offline")
+
+    def _on_remove_offline_folder(self, _button, path: str) -> None:
+        self.cfg["offline_folders"] = [p for p in self._offline_folders() if p != path]
+        self.cfg.save()
+        self._rebuild_offline_rows()
+        self.toast(f"“{path}” is no longer kept offline. Its files stay cached until space is needed.")
+
+    def _on_show_trash_changed(self, row, _pspec) -> None:
+        self.cfg["show_trash"] = row.get_active()
         self.cfg.save()
         self._suggest_reconnect()
 

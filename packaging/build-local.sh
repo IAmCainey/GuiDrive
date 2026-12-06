@@ -9,5 +9,5 @@ rm -rf "$out" && mkdir -p "$out"
 tar -C "$root" --exclude=.venv --exclude=__pycache__ --exclude=.pytest_cache \
     --exclude='packaging/local' --exclude=build --exclude='*.egg-info' \
     --transform "s,^\.,GuiDrive-$ver," -czf "$out/guidrive-$ver.tar.gz" .
-sed -e "s|^source=.*|source=(\"guidrive-\$pkgver.tar.gz\")|" -e "s|^sha256sums=.*|sha256sums=('SKIP')|" "$root/packaging/PKGBUILD" > "$out/PKGBUILD"
+sed -e "s|^pkgver=.*|pkgver=$ver|" -e "s|^source=.*|source=(\"guidrive-\$pkgver.tar.gz\")|" -e "s|^sha256sums=.*|sha256sums=('SKIP')|" "$root/packaging/PKGBUILD" > "$out/PKGBUILD"
 cd "$out" && makepkg -f --nocheck "$@"

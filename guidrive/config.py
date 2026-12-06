@@ -12,7 +12,7 @@ ISSUES_URL = "https://github.com/IAmCainey/GuiDrive/issues"
 # Keyring entries keep the original id so existing sign-ins keep working.
 KEYRING_ID = "io.github.guidrive.GuiDrive"
 APP_NAME = "GuiDrive"
-VERSION = "0.3.3"
+VERSION = "0.4.0"
 
 # OAuth client that ships with the app (see oauth_client.py). Users can override
 # it with their own client from the GUI or with GUIDRIVE_CLIENT_ID / _SECRET.
@@ -45,6 +45,8 @@ DEFAULTS: dict = {
     "google_docs": "link",   # "link", "office" or "opendocument"
     "show_shared": True,     # "Shared with me" and "Shared drives" folders
     "tray_icon": True,       # status icon in the system tray
+    "show_trash": True,      # "Trash" folder for restoring deleted items
+    "offline_folders": [],   # folders (relative to the mount point) kept downloaded
 }
 
 

@@ -114,6 +114,20 @@ MENU_PATH = "/MenuBar"
 MENU_STATUS, MENU_OPEN, MENU_SETTINGS, MENU_DISCONNECT = 1, 2, 3, 4
 
 
+def human_bytes(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1000:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000
+    return f"{n:.1f} TB"
+
+
+def pin_progress(status: dict) -> tuple[int, int]:
+    """(files ready, files total) across all "keep offline" folders."""
+    pins = [p for p in status.get("pins", []) if not p.get("error")]
+    return sum(p["cached"] for p in pins), sum(p["files"] for p in pins)
+
+
 def describe(status: dict) -> tuple[str, str]:
     """(state, human-readable text) for a filesystem status snapshot."""
     failed = status.get("failed", [])
@@ -126,7 +140,14 @@ def describe(status: dict) -> tuple[str, str]:
         return "offline", "Offline: showing cached files"
     if uploading:
         what = uploading[0] if len(uploading) == 1 else f"{len(uploading)} files"
+        sent, total = status.get("upload_sent", 0), status.get("upload_total", 0)
+        if total >= 1_000_000:  # show progress for anything bigger than ~1 MB
+            pct = min(100, int(sent * 100 / total))
+            return "sync", f"Uploading {what}: {pct}% ({human_bytes(sent)} of {human_bytes(total)})"
         return "sync", f"Uploading {what}…"
+    ready, total = pin_progress(status)
+    if ready < total:
+        return "sync", f"Making files available offline: {ready} of {total}"
     if downloading:
         what = downloading[0] if len(downloading) == 1 else f"{len(downloading)} files"
         return "sync", f"Downloading {what}…"

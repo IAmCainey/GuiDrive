@@ -63,7 +63,8 @@ SLASH_SUBST = "／"  # FULLWIDTH SOLIDUS stands in for "/" in Drive names
 
 SHARED_WITH_ME = "virtual-shared-with-me"
 SHARED_DRIVES = "virtual-shared-drives"
-VIRTUAL_NAMES = {SHARED_WITH_ME: "Shared with me", SHARED_DRIVES: "Shared drives"}
+TRASH = "virtual-trash"
+VIRTUAL_NAMES = {SHARED_WITH_ME: "Shared with me", SHARED_DRIVES: "Shared drives", TRASH: "Trash"}
 
 # Temporary and lock files that stay on this computer and are never uploaded.
 LOCAL_ONLY_PATTERNS = (
@@ -95,7 +96,8 @@ class Node:
     __slots__ = ("id", "drive_id", "title", "name", "mime", "size", "mtime", "ctime",
                  "md5", "revision", "link", "can_edit", "parent", "children", "listed_at",
                  "writers", "dirty", "local_size", "pending_mtime", "base_revision",
-                 "virtual", "local_only", "drive_root", "unlinked", "formats", "export_size")
+                 "virtual", "local_only", "drive_root", "unlinked", "formats", "export_size",
+                 "meta", "in_trash")
 
     def __init__(self, meta: dict, formats: dict | None = None, *, virtual: bool = False,
                  local_only: bool = False, drive_root: bool = False):
@@ -117,9 +119,11 @@ class Node:
         self.unlinked = False
         self.formats = formats or {}
         self.export_size: int | None = None
+        self.in_trash = False
         self.update(meta)
 
     def update(self, meta: dict) -> None:
+        self.meta = meta
         mime = meta.get("mimeType", "")
         if mime == SHORTCUT_MIME:
             details = meta.get("shortcutDetails", {})
@@ -158,7 +162,7 @@ class Node:
 
     @property
     def read_only(self) -> bool:
-        return self.is_native or not self.can_edit or self.virtual
+        return self.is_native or not self.can_edit or self.virtual or self.in_trash
 
     @property
     def version(self) -> str:
@@ -353,6 +357,28 @@ class ContentCache:
             entry = self._entries[file_id] = CacheEntry(self.dir, file_id, version, size)
             return entry
 
+    def forget(self, file_id: str) -> None:
+        """Close an entry's file descriptor; its data stays cached on disk."""
+        with self._lock:
+            entry = self._entries.get(file_id)
+            if entry is None or entry.inflight:
+                return
+            del self._entries[file_id]
+        entry.close()
+
+    def is_complete(self, file_id: str, version: str, size: int) -> bool:
+        """True if the file's content is fully cached for this version (no fd needed)."""
+        entry = self.peek(file_id)
+        if entry is not None and entry.version == version:
+            return len(entry.have) >= entry.chunk_count()
+        try:
+            meta = json.loads((self.dir / f"{file_id}.json").read_text())
+        except (OSError, ValueError):
+            return False
+        chunks = (size + CHUNK - 1) // CHUNK
+        return (meta.get("version") == version and meta.get("size") == size
+                and len(meta.get("chunks", [])) >= chunks)
+
     def peek(self, file_id: str) -> CacheEntry | None:
         with self._lock:
             return self._entries.get(file_id)
@@ -415,12 +441,25 @@ class Status:
         self.path = path
         self.client = client
         self.lock = threading.Lock()
-        self.uploading: dict[str, str] = {}      # node id -> title
+        self.uploading: dict[str, list] = {}     # node id -> [title, sent, total]
+        self.pins: dict[str, dict] = {}          # pinned path -> progress report
         self.failed: dict[str, tuple[str, str]] = {}  # node id -> (title, error)
         self.conflicts: deque[dict] = deque(maxlen=20)
         self.downloading: Counter[str] = Counter()  # title -> active chunk downloads
         self.listeners: list = []  # called with each changed snapshot
         self._last_written = None
+
+    def set_upload(self, node_id: str, title: str, sent: int = 0, total: int = 0) -> None:
+        with self.lock:
+            self.uploading[node_id] = [title, sent, total]
+
+    def end_upload(self, node_id: str) -> None:
+        with self.lock:
+            self.uploading.pop(node_id, None)
+
+    def set_pins(self, pins: dict[str, dict]) -> None:
+        with self.lock:
+            self.pins = {k: dict(v) for k, v in pins.items()}
 
     def begin_download(self, title: str) -> None:
         with self.lock:
@@ -437,7 +476,10 @@ class Status:
             return {
                 "pid": os.getpid(),
                 "online": self.client.online,
-                "uploading": sorted(self.uploading.values()),
+                "uploading": sorted(u[0] for u in self.uploading.values()),
+                "upload_sent": sum(u[1] for u in self.uploading.values()),
+                "upload_total": sum(u[2] for u in self.uploading.values()),
+                "pins": [dict(v, path=k) for k, v in sorted(self.pins.items())],
                 "failed": [{"name": n, "error": e} for n, e in self.failed.values()],
                 "conflicts": list(self.conflicts),
                 "downloading": sorted(self.downloading),
@@ -523,12 +565,21 @@ class DriveFS(Operations):
 
     def __init__(self, client: DriveClient, cache_dir: Path, cache_max_bytes: int = 4 << 30,
                  poll_interval: float = 30, dir_ttl: float = 600, google_docs: str = "link",
-                 show_shared: bool = True, status_path: Path | None = None):
+                 show_shared: bool = True, status_path: Path | None = None,
+                 show_trash: bool = True, pins_provider=None, pin_interval: float = 60):
         self.client = client
         self.poll_interval = poll_interval
         self.dir_ttl = dir_ttl
         self.formats = EXPORT_FORMATS.get(google_docs, {})
         self.show_shared = show_shared
+        self.virtual_ids = ([SHARED_WITH_ME, SHARED_DRIVES] if show_shared else []) + (
+            [TRASH] if show_trash else [])
+        self.pins_provider = pins_provider or (lambda: [])
+        self.pin_interval = pin_interval
+        self.pinned_ids: set[str] = set()
+        self._pin_done: dict[str, str] = {}  # node id -> version known to be fully cached
+        self._pin_wake = threading.Event()
+        self.tree_path = Path(cache_dir) / "tree.json"
         self.tree_lock = threading.RLock()
         self.nodes: dict[str, Node] = {}
         self.handles: dict[int, Handle] = {}
@@ -543,16 +594,25 @@ class DriveFS(Operations):
         self._stop = threading.Event()
         self._quota: tuple[float, dict] = (0.0, {})
 
-        root = self._new_node(client.get("root"))
-        root.name = ""
-        self.root_id = root.id
-        self.nodes[root.id] = root
         now = _now_iso()
         for vid, vname in VIRTUAL_NAMES.items():
             v = Node({"id": vid, "name": vname, "mimeType": FOLDER_MIME, "modifiedTime": now},
                      virtual=True)
             self.nodes[vid] = v
-        self._change_token = client.start_page_token()
+        self._change_token: str | None
+        try:
+            root = self._new_node(client.get("root"))
+            self._change_token = client.start_page_token()
+        except OfflineError:
+            # Start from the saved folder structure so cached files work without internet.
+            if not self._load_tree():
+                raise
+            log.warning("starting offline from the saved folder structure")
+            self._change_token = None
+        else:
+            root.name = ""
+            self.root_id = root.id
+            self.nodes[root.id] = root
 
     def _new_node(self, meta: dict, **kwargs) -> Node:
         return Node(meta, self.formats, **kwargs)
@@ -562,6 +622,8 @@ class DriveFS(Operations):
     def init(self, path):
         threading.Thread(target=self._poll_changes, name="changes", daemon=True).start()
         threading.Thread(target=self._status_loop, name="status", daemon=True).start()
+        threading.Thread(target=self._pin_loop, name="pins", daemon=True).start()
+        threading.Thread(target=self._tree_save_loop, name="tree-save", daemon=True).start()
 
     def destroy(self, path):
         self._stop.set()
@@ -573,6 +635,7 @@ class DriveFS(Operations):
                     self._upload(node)
                 except Exception as e:
                     log.error("could not upload %s on unmount: %s", node.title, e)
+        self._save_tree()
         self.status.clear_file()
 
     def _status_loop(self) -> None:
@@ -610,7 +673,7 @@ class DriveFS(Operations):
                             child.local_only or child.dirty or child.writers):
                         fresh.append(child)
                 d.children = self._assign_names(fresh, d.id)
-                if d.id == self.root_id and self.show_shared:
+                if d.id == self.root_id:
                     self._add_virtual_dirs(d)
                 d.listed_at = time.monotonic()
 
@@ -622,8 +685,11 @@ class DriveFS(Operations):
                      for dr in self.client.list_drives()]
         elif d.id == SHARED_WITH_ME:
             items = self.client.list_shared_with_me()
+        elif d.id == TRASH:
+            items = self.client.list_trash()
         else:
-            items = self.client.list_children(d.drive_id)
+            items = self.client.list_children(d.drive_id, trashed=d.in_trash)
+        in_trash = d.id == TRASH or d.in_trash
         out: list[Node] = []
         with self.tree_lock:
             for meta in items:
@@ -637,11 +703,16 @@ class DriveFS(Operations):
                     if node.version != old_version and not node.is_dir:
                         self.cache.drop(node.id)
                         node.export_size = None
+                if node.in_trash != in_trash:
+                    node.in_trash = in_trash
+                    if node.is_dir:
+                        node.children = None  # contents differ inside/outside the trash
                 out.append(node)
         return out
 
     def _add_virtual_dirs(self, root: Node) -> None:
-        for vid, vname in VIRTUAL_NAMES.items():
+        for vid in self.virtual_ids:
+            vname = VIRTUAL_NAMES[vid]
             clash = root.children.pop(vname, None)
             if clash:  # a real folder with the same name gets a suffix
                 real = self.nodes[clash]
@@ -733,12 +804,21 @@ class DriveFS(Operations):
                 self.nodes.pop(node.id, None)
 
     def _remove(self, node: Node) -> None:
-        if not node.local_only:
+        """Delete: to the Drive trash normally, permanently when already in the trash."""
+        if node.in_trash:
+            self.client.delete(node.id)
+        elif not node.local_only:
             self.client.trash(node.id)
+            self._mark_stale(TRASH)
         self._forget(node)
 
+    def _mark_stale(self, node_id: str) -> None:
+        node = self.nodes.get(node_id)
+        if node is not None:
+            node.listed_at = float("-inf")
+
     def _writable_parent(self, parent: Node) -> None:
-        if parent.virtual:
+        if parent.virtual or parent.in_trash:
             raise FuseOSError(errno.EACCES)
 
     # -- content helpers -----------------------------------------------------
@@ -811,20 +891,21 @@ class DriveFS(Operations):
                 node.dirty = False  # writes during the upload set it again
                 mtime = node.pending_mtime
                 base = node.base_revision
-            with self.status.lock:
-                self.status.uploading[node.id] = node.title
+            total = entry.size
+            self.status.set_upload(node.id, node.title, 0, total)
             try:
                 if base and self._has_conflict(node, base):
                     self._save_conflicted_copy(node, entry)
                     return
-                meta = self.client.upload(node.id, str(entry.data_path), modified_ns=mtime)
+                meta = self.client.upload(
+                    node.id, str(entry.data_path), modified_ns=mtime,
+                    progress=lambda sent, size: self.status.set_upload(node.id, node.title, sent, size))
             except Exception:
                 with self.tree_lock:
                     node.dirty = True
                 raise
             finally:
-                with self.status.lock:
-                    self.status.uploading.pop(node.id, None)
+                self.status.end_upload(node.id)
             with self.tree_lock:
                 node.update(meta)
                 node.base_revision = node.revision
@@ -891,7 +972,7 @@ class DriveFS(Operations):
 
     def _stat(self, node: Node) -> dict:
         if node.is_dir:
-            mode = stat.S_IFDIR | (0o555 if node.virtual else 0o755)
+            mode = stat.S_IFDIR | (0o555 if node.virtual and node.id != TRASH else 0o755)
         elif node.read_only:
             mode = stat.S_IFREG | 0o444
         else:
@@ -916,6 +997,13 @@ class DriveFS(Operations):
 
     def _poll_changes(self) -> None:
         while not self._stop.wait(self.poll_interval):
+            if self._change_token is None:  # started offline: catch up once reconnected
+                try:
+                    self._change_token = self.client.start_page_token()
+                except Exception:
+                    continue
+                self._reconnected_after_offline_start()
+                continue
             try:
                 changes, self._change_token = self.client.changes(self._change_token)
             except Exception as e:
@@ -943,6 +1031,8 @@ class DriveFS(Operations):
                         node.export_size = None
             if not any(p in self.nodes for p in stale):
                 stale.add(SHARED_WITH_ME)  # not in our tree: probably shared with us
+            if removed or (node is not None and node.in_trash):
+                stale.add(TRASH)
             for pid in stale:
                 parent = self.nodes.get(pid)
                 if parent is not None and parent.is_dir:
@@ -1067,9 +1157,15 @@ class DriveFS(Operations):
             return 0
         if upload:
             self._upload_with_retry(node)
-        protected = {n.id for n in self.nodes.values() if n.writers or n.dirty or n.is_local}
-        self.cache.evict(protected)
+        elif not (node.is_local or node.dirty or node.writers) and not self._open_handles(node):
+            self.cache.forget(node.id)  # keep the data, release the file descriptor
+        self.cache.evict(self._protected_ids())
         return 0
+
+    def _protected_ids(self) -> set[str]:
+        with self.tree_lock:
+            busy = {n.id for n in self.nodes.values() if n.writers or n.dirty or n.is_local}
+        return busy | self.pinned_ids
 
     @_translate_errors
     def fsync(self, path, datasync, fi):
@@ -1171,8 +1267,7 @@ class DriveFS(Operations):
         self._ensure_listed(node)
         if node.children:
             raise FuseOSError(errno.ENOTEMPTY)
-        self.client.trash(node.id)
-        self._detach(node)
+        self._remove(node)
         return 0
 
     @_translate_errors
@@ -1183,6 +1278,8 @@ class DriveFS(Operations):
         if node.virtual or node.drive_root:
             raise FuseOSError(errno.EACCES)
         new_parent, new_name = self._resolve_parent(new)
+        if node.in_trash or new_parent.id == TRASH or new_parent.in_trash:
+            return self._rename_trash(node, new_parent, new_name)
         moving = node.parent != new_parent.id
         if new_parent.virtual and moving:
             raise FuseOSError(errno.EACCES)
@@ -1245,6 +1342,38 @@ class DriveFS(Operations):
             else:
                 node.title = meta.get("name", title)
         self._attach(new_parent, new_name, node)
+        return 0
+
+    def _rename_trash(self, node: Node, new_parent: Node, new_name: str) -> int:
+        """Moves into the Trash folder trash an item; moves out of it restore the item."""
+        if new_parent.id == TRASH and not node.in_trash:
+            if node.virtual or node.drive_root:
+                raise FuseOSError(errno.EACCES)
+            self._remove(node)
+            return 0
+        if new_parent.id == TRASH or new_parent.in_trash or new_parent.virtual:
+            raise FuseOSError(errno.EACCES)  # no renaming or moving within the trash
+        if self._lookup(new_parent, new_name) is not None:
+            raise FuseOSError(errno.EEXIST)  # never overwrite anything when restoring
+        title = drive_title(new_name)
+        suffix = node.display_suffix()
+        if suffix and title.endswith(suffix):
+            title = title[: -len(suffix)]
+        old_parents = list(node.meta.get("parents") or [])
+        moving = new_parent.drive_id not in old_parents
+        meta = self.client.update(
+            node.id, trashed=False,
+            name=title if title != node.title else None,
+            add_parent=new_parent.drive_id if moving else None,
+            remove_parent=",".join(old_parents) if moving and old_parents else None)
+        self._detach(node)
+        with self.tree_lock:
+            node.update(meta)
+            node.in_trash = False
+            if node.is_dir:
+                node.children = None
+        self._attach(new_parent, new_name, node)
+        self._mark_stale(TRASH)
         return 0
 
     def _replace_content(self, src: Node, dst: Node) -> None:
@@ -1310,6 +1439,160 @@ class DriveFS(Operations):
             with self.tree_lock:
                 node.update(meta)
         return 0
+
+    # -- keep offline (pinned folders) -----------------------------------------
+
+    def _pin_loop(self) -> None:
+        last = None
+        while not self._stop.is_set():
+            paths = self._pin_paths()
+            if paths != last or self._pin_wake.is_set():
+                self._pin_wake.clear()
+            last = paths
+            try:
+                self._sync_pins(paths)
+            except Exception:
+                log.exception("offline sync failed")
+            # Sleep, but wake early when the list of pinned folders changes.
+            deadline = time.monotonic() + self.pin_interval
+            while time.monotonic() < deadline and not self._stop.is_set():
+                if self._pin_wake.wait(min(3, self.pin_interval)) or self._pin_paths() != paths:
+                    break
+
+    def _pin_paths(self) -> list[str]:
+        try:
+            return sorted({p.strip("/") for p in self.pins_provider() if p.strip("/")})
+        except Exception:
+            return []
+
+    def _walk_files(self, node: Node, seen: set[str]):
+        if node.id in seen or node.local_only:
+            return
+        seen.add(node.id)
+        if not node.is_dir:
+            yield node
+            return
+        self._ensure_listed(node)
+        with self.tree_lock:
+            children = [self.nodes[c] for c in (node.children or {}).values() if c in self.nodes]
+        for child in children:
+            if not child.virtual:
+                yield from self._walk_files(child, seen)
+
+    def _sync_pins(self, paths: list[str]) -> None:
+        report: dict[str, dict] = {}
+        pinned: set[str] = set()
+        jobs: list[tuple[str, Node]] = []
+        for path in paths:
+            try:
+                root = self._resolve("/" + path)
+                files = [f for f in self._walk_files(root, set())
+                         if not f.is_native or f.export]
+            except (FuseOSError, OfflineError, DriveError) as e:
+                report[path] = {"files": 0, "cached": 0, "bytes": 0,
+                                "error": "Not found" if isinstance(e, FuseOSError) else "Offline"}
+                continue
+            cached = 0
+            for f in files:
+                pinned.add(f.id)
+                if self._pin_cached(f):
+                    cached += 1
+                else:
+                    jobs.append((path, f))
+            report[path] = {"files": len(files), "cached": cached,
+                            "bytes": sum(f.current_size() for f in files)}
+        self.pinned_ids = pinned
+        self.status.set_pins(report)
+        for path, f in jobs:
+            if self._stop.is_set() or self._pin_paths() != paths:
+                return
+            try:
+                self._download_for_offline(f)
+            except OfflineError:
+                return  # try again when back online
+            except Exception as e:
+                log.warning("could not make %s available offline: %s", f.title, e)
+                continue
+            report[path]["cached"] += 1
+            self.status.set_pins(report)
+
+    def _pin_cached(self, node: Node) -> bool:
+        if node.is_local or self._pin_done.get(node.id) == node.version:
+            return True
+        if node.is_native:
+            ok = self._known_export_size(node) is not None and self._export_path(node).exists()
+        else:
+            ok = self.cache.is_complete(node.id, node.version, node.size)
+        if ok:
+            self._pin_done[node.id] = node.version
+        return ok
+
+    def _download_for_offline(self, node: Node) -> None:
+        if node.is_native:
+            self._ensure_export(node)
+        else:
+            entry = self.cache.get(node.id, node.version, node.size)
+            entry.ensure_all(self._fetcher(node))
+            if not (node.is_local or node.writers or self._open_handles(node)):
+                self.cache.forget(node.id)
+        self._pin_done[node.id] = node.version
+
+    # -- saved folder structure (for starting offline) -------------------------
+
+    def _tree_save_loop(self) -> None:
+        while not self._stop.wait(300):
+            self._save_tree()
+
+    def _save_tree(self) -> None:
+        if self._change_token is None and not self.client.online:
+            return  # never overwrite a good snapshot with one loaded from it
+        with self.tree_lock:
+            nodes = [{
+                "meta": n.meta, "drive_id": n.drive_id, "name": n.name, "parent": n.parent,
+                "children": n.children, "virtual": n.virtual, "drive_root": n.drive_root,
+                "in_trash": n.in_trash,
+            } for n in self.nodes.values() if not n.local_only and n.meta is not None]
+            data = {"version": 1, "root_id": self.root_id, "nodes": nodes}
+        try:
+            tmp = self.tree_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data))
+            tmp.replace(self.tree_path)
+        except OSError as e:
+            log.warning("could not save folder structure: %s", e)
+
+    def _load_tree(self) -> bool:
+        try:
+            data = json.loads(self.tree_path.read_text())
+        except (OSError, ValueError):
+            return False
+        if data.get("version") != 1:
+            return False
+        for item in data["nodes"]:
+            if item["virtual"]:
+                node = self.nodes.get(item["meta"]["id"])
+                if node is None:
+                    continue
+            else:
+                node = self._new_node(item["meta"], drive_root=item["drive_root"])
+                self.nodes[node.id] = node
+            node.drive_id = item["drive_id"]
+            node.name = item["name"]
+            node.parent = item["parent"]
+            node.children = item["children"]
+            node.in_trash = item["in_trash"]
+        self.root_id = data["root_id"]
+        self.nodes[self.root_id].name = ""
+        # Listings are stale (refreshed when online) but usable while offline.
+        self.client.online = False
+        self.client.last_offline = time.monotonic()
+        return True
+
+    def _reconnected_after_offline_start(self) -> None:
+        log.info("back online: refreshing folder listings")
+        with self.tree_lock:
+            for node in self.nodes.values():
+                if node.is_dir:
+                    node.listed_at = float("-inf")
 
     # chmod/chown are accepted and ignored so that `cp -a`, rsync etc. work.
     def chmod(self, path, mode):

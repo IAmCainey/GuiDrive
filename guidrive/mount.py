@@ -62,7 +62,10 @@ def main(argv: list[str] | None = None) -> int:
             poll_interval=float(cfg["poll_interval"]),
             google_docs=str(cfg["google_docs"]),
             show_shared=bool(cfg["show_shared"]),
+            show_trash=bool(cfg["show_trash"]),
             status_path=STATUS_FILE,
+            # Re-read each time so folders pinned in the app apply without reconnecting.
+            pins_provider=lambda: Config.load().get("offline_folders", []),
         )
     except AuthError as e:
         log.error("%s", e)

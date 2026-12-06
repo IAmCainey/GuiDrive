@@ -24,8 +24,16 @@ Drive appears at `~/GoogleDrive` in every file manager, editor and terminal.
   a menu with Settings and Disconnect. Problems also appear as desktop notifications.
   The icon works with KDE Plasma, Waybar and other StatusNotifierItem trays. On GNOME
   it needs the AppIndicator extension.
-* **Works offline** for everything already cached. Folder listings you have seen
-  stay browsable.
+* **Keep offline.** Choose folders whose files are always downloaded and kept up
+  to date, so they open instantly and work without internet. GuiDrive also
+  remembers your folder structure, so it **starts even without a connection** and
+  everything already downloaded keeps working. Folder listings you have seen
+  stay browsable offline.
+* **Upload progress.** Large uploads show a percentage and size in the app and the
+  tray icon's tooltip and menu.
+* **Trash folder.** Your Drive trash appears as `Trash`. Move an item out of it to
+  restore it, or delete it there to remove it permanently. Moving something into
+  `Trash` trashes it. You can turn the folder off.
 * **Google Docs, Sheets and Slides** appear as small `.gdoc.html`-style links that
   open in the browser, or, if you prefer, as read-only `.docx/.xlsx/.pptx` or
   `.odt/.ods/.odp` exports.

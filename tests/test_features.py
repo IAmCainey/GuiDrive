@@ -52,7 +52,7 @@ def test_real_folder_named_like_virtual_one(tmp_path):
 def test_shared_folders_can_be_hidden(tmp_path):
     mp, t = _mount(tmp_path, FakeDrive(), show_shared=False)
     try:
-        assert os.listdir(mp) == []
+        assert os.listdir(mp) == ["Trash"]
     finally:
         _unmount(mp, t)
 
