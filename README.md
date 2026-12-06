@@ -34,12 +34,43 @@ Drive appears at `~/GoogleDrive` in every file manager, editor and terminal.
 
 ## Install (Arch Linux)
 
+### Option 1: ready-made package (easiest)
+
+Download and install the latest release in one step. Pacman fetches all the
+dependencies from the official repos:
+
 ```sh
-sudo pacman -S --needed python-gobject gtk4 libadwaita libsecret python-requests python-mfusepy fuse3
+sudo pacman -U https://github.com/IAmCainey/GuiDrive/releases/download/v0.3.3/guidrive-0.3.3-1-any.pkg.tar.zst
 ```
 
-From the AUR, once it is published: `yay -S guidrive`.
-Releases: <https://github.com/IAmCainey/GuiDrive/releases>. To build the package yourself, run `makepkg -si` in `packaging/`.
+Then open **GuiDrive** from your app menu. New versions are published on the
+[Releases page](https://github.com/IAmCainey/GuiDrive/releases). Install them the
+same way, using the new file's link.
+
+### Option 2: build the package yourself
+
+```sh
+git clone https://github.com/IAmCainey/GuiDrive
+cd GuiDrive/packaging
+makepkg -si
+```
+
+`makepkg` downloads the tagged release, checks its checksum, builds the package
+and installs it with its dependencies.
+
+### Option 3: AUR (coming soon)
+
+GuiDrive will be available as `guidrive` on the AUR once new account registration
+reopens there: `yay -S guidrive`.
+
+### Uninstall
+
+```sh
+sudo pacman -R guidrive
+```
+
+Sign out in the app first if you also want to revoke GuiDrive's access to your
+Google account and delete its cache.
 
 ### Run from source
 
