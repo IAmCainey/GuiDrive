@@ -1,0 +1,14 @@
+# Optional alternative to the GUI's "Connect at login" switch:
+#   systemctl --user enable --now guidrive-mount.service
+[Unit]
+Description=GuiDrive: Google Drive folder
+After=network-online.target graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/guidrive-mount
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

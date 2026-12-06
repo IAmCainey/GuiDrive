@@ -1,0 +1,120 @@
+# GuiDrive
+
+Use your Google Drive as an ordinary folder on Linux. GuiDrive is a small
+GTK 4 / libadwaita app: sign in with Google, flip **Connected**, and your
+Drive appears at `~/GoogleDrive` in every file manager, editor and terminal.
+
+* **Virtual files.** Nothing is downloaded up front. Folders are listed on demand.
+  File contents are fetched in 8 MiB chunks only when an app reads them, so
+  you can seek around a 4 GB video without downloading all of it.
+* **Offline cache.** Data you have read is kept in `~/.cache/guidrive`, up to a
+  size limit you set, so files you open again load instantly.
+* **Read and write.** Create, edit, rename, move and delete files and folders.
+  Edits are uploaded when the file is closed. Deleting moves items to the Drive trash.
+* **Stays in sync.** Changes made on other devices appear within about 30 s,
+  through the Drive changes feed.
+* **Shared with me and Shared drives** appear as folders at the top level. You can turn them off.
+* **Safe saving.** Office and editor lock and temp files stay on your computer. When an
+  app saves by writing a temp file and renaming it over the original, the new
+  content goes into the *same* Drive file, so sharing links and version history are kept.
+* **Conflict protection.** If a file was changed on another device while you were editing
+  it, your version is saved as `name (conflicted copy …)` instead of overwriting it.
+* **Tray icon and notifications.** A system tray icon shows whether Drive is up to
+  date, syncing, offline or has a problem. Click it to open the folder. Right-click for
+  a menu with Settings and Disconnect. Problems also appear as desktop notifications.
+  The icon works with KDE Plasma, Waybar and other StatusNotifierItem trays. On GNOME
+  it needs the AppIndicator extension.
+* **Works offline** for everything already cached. Folder listings you have seen
+  stay browsable.
+* **Google Docs, Sheets and Slides** appear as small `.gdoc.html`-style links that
+  open in the browser, or, if you prefer, as read-only `.docx/.xlsx/.pptx` or
+  `.odt/.ods/.odp` exports.
+* **Secure sign-in.** OAuth 2.0 with PKCE in your own browser. The token is kept in the
+  system keyring (GNOME Keyring / KWallet via Secret Service).
+
+## Install (Arch Linux)
+
+```sh
+sudo pacman -S --needed python-gobject gtk4 libadwaita libsecret python-requests python-mfusepy fuse3
+```
+
+From the AUR, once it is published: `yay -S guidrive`.
+Releases: <https://github.com/IAmCainey/GuiDrive/releases>. To build the package yourself, run `makepkg -si` in `packaging/`.
+
+### Run from source
+
+```sh
+python -m guidrive          # the app
+python -m guidrive.mount    # mount without the GUI (after signing in once)
+```
+
+## Signing in
+
+Click **Sign in with Google**, choose your account in the browser and allow
+access to Google Drive. That's all. GuiDrive ships with its own Google OAuth
+client (`guidrive/oauth_client.py`).
+
+### Using your own Google API client (optional)
+
+Anyone can use their own client instead. You might want to if you build GuiDrive
+yourself, or to avoid the shared client's limits:
+
+1. Open <https://console.cloud.google.com/>, create a project, and enable the
+   **Google Drive API** (APIs & Services → Library).
+2. **Google Auth Platform → Branding:** fill in an app name and your email.
+   **Audience:** choose *External*, then click **Publish app**. While a client is
+   in *Testing*, Google signs users out every 7 days.
+3. **Clients → Create client → Desktop app.** Copy the client ID and secret.
+4. On GuiDrive's sign-in page, click **Advanced options**, paste both, and sign in.
+   You can also set `GUIDRIVE_CLIENT_ID` / `GUIDRIVE_CLIENT_SECRET` in the environment.
+
+### Distributing a shared client publicly
+
+The full-Drive scope (`https://www.googleapis.com/auth/drive`) is a Google
+**restricted** scope. A client shared by many users must pass Google’s OAuth
+verification and an annual third-party security assessment (CASA). Until it does,
+the client is limited to 100 users and shows the unverified-app warning.
+Most open-source Drive tools (for example rclone) ask each user to create their
+own client, as described above, and GuiDrive supports that out of the box.
+
+## How it works
+
+```
+ GUI (gui.py)  ── sign-in (auth.py) ──► keyring
+      │ starts / stops
+      ▼
+ guidrive-mount (mount.py) ── FUSE (fs.py, mfusepy/libfuse3) ── Drive REST v3 (drive.py)
+                                     │
+                                     └── chunk cache: ~/.cache/guidrive/content
+```
+
+The mount runs as a separate process. It keeps running after you close the window,
+and it can be started at login (the **Connect at login** switch, or
+`systemctl --user enable --now guidrive-mount`). Logs are written to
+`~/.local/state/guidrive/mount.log`.
+
+## Limitations
+
+* Edits are uploaded when a file is closed.
+* Google Docs files cannot be edited through the folder. Exports are read-only.
+  Google limits exports to 10 MB, and an exported file shows a size of 0 until it is first opened.
+* A file opened for writing is downloaded in full first.
+* Items in *Shared with me* can be read and edited, but not moved out of that folder.
+
+## Development
+
+```sh
+python -m venv --system-site-packages .venv
+.venv/bin/pip install mfusepy pytest
+.venv/bin/python -m pytest tests     # mounts a real FUSE fs backed by an in-memory fake Drive
+```
+
+## Support and privacy
+
+* Bugs and questions: <https://github.com/IAmCainey/GuiDrive/issues>. Please
+  include the relevant lines from `~/.local/state/guidrive/mount.log`.
+* GuiDrive has no servers and collects no data. See [PRIVACY.md](PRIVACY.md).
+
+## License
+
+MIT © IAmCainey

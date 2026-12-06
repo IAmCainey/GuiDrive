@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GuiDrive
+GenericName=Google Drive Client
+Comment=Use your Google Drive files as a folder on your computer
+Exec=guidrive
+Icon=io.github.IAmCainey.GuiDrive
+Terminal=false
+Categories=Network;FileTransfer;GTK;
+Keywords=google;drive;cloud;sync;mount;fuse;
+StartupNotify=true

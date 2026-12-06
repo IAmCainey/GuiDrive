@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "guidrive"
+version = "0.3.3"
+description = "Mount Google Drive as a folder on Linux, with a GTK sign-in app"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "IAmCainey" }]
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.28",
+    "mfusepy>=3.0",
+    # PyGObject, GTK 4, libadwaita >= 1.6 and libsecret come from the system.
+]
+
+[project.urls]
+Homepage = "https://github.com/IAmCainey/GuiDrive"
+Issues = "https://github.com/IAmCainey/GuiDrive/issues"
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+guidrive-mount = "guidrive.mount:main"
+
+[project.gui-scripts]
+guidrive = "guidrive.gui:main"
+
+[tool.setuptools]
+packages = ["guidrive"]
+
+[tool.setuptools.package-data]
+guidrive = ["icons/*.svg"]
