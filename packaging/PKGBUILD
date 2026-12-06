@@ -1,4 +1,4 @@
-# Maintainer: IAmCainey <https://github.com/IAmCainey>
+# Maintainer: IAmCainey <IAmCainey@users.noreply.github.com>
 pkgname=guidrive
 _repo=GuiDrive
 _appid=io.github.IAmCainey.GuiDrive
@@ -11,11 +11,10 @@ license=('MIT')
 depends=('python' 'python-gobject' 'gtk4' 'libadwaita>=1:1.6' 'libsecret'
          'python-requests' 'python-mfusepy' 'fuse3')
 makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel')
-checkdepends=('python-pytest')
 optdepends=('gnome-keyring: store the sign-in token in the keyring'
             'kwallet: store the sign-in token in KWallet (via its Secret Service API)')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('a37e1152be17981374629cce45002485544c0ebf3cf3b83635014e8f6cd89466')
 
 build() {
   cd "$_repo-$pkgver"
