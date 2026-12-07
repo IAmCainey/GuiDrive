@@ -115,11 +115,14 @@ def main(argv: list[str] | None = None) -> int:
     # libfuse installs SIGINT/SIGTERM handlers that unmount cleanly.
     log.info("mounting %s for %s", mountpoint, creds.email or "account")
     try:
-        run(fs, str(mountpoint), debug=args.debug)
+        how = run(fs, str(mountpoint), debug=args.debug)
     finally:
         if tray:
             tray.stop()
-    log.info("unmounted %s", mountpoint)
+    if how == "stopped":
+        log.info("disconnected %s (stopped by the system, e.g. logout or shutdown)", mountpoint)
+    else:
+        log.info("unmounted %s", mountpoint)
     return 0
 
 

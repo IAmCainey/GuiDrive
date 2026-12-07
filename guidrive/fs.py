@@ -1948,12 +1948,25 @@ class DriveFS(Operations):
         return 0
 
 
-def run(ops: DriveFS, mountpoint: str, debug: bool = False, **options) -> None:
-    """Mount `ops` at `mountpoint` and serve requests until unmounted (blocks)."""
+FUSE_LOOP_ENDED_BY_SIGNAL = 8  # fuse_main()'s result when a signal stops it
+
+
+def run(ops: DriveFS, mountpoint: str, debug: bool = False, **options) -> str:
+    """Mount `ops` at `mountpoint` and serve requests until unmounted (blocks).
+
+    Returns "unmounted", or "stopped" when a signal ended it (logout, shutdown,
+    `systemctl stop`). Either way libfuse has unmounted the folder and run destroy()
+    (which uploads anything still pending) before this returns."""
     opts = {"fsname": "guidrive", "subtype": "guidrive", "default_permissions": True,
             "noatime": True}
     opts.update(options)
-    FUSE(ops, mountpoint, raw_fi=True, foreground=True, nothreads=False, debug=debug, **opts)
+    try:
+        FUSE(ops, mountpoint, raw_fi=True, foreground=True, nothreads=False, debug=debug, **opts)
+    except RuntimeError as e:
+        if e.args == (FUSE_LOOP_ENDED_BY_SIGNAL,):
+            return "stopped"
+        raise
+    return "unmounted"
 
 
 def clear_cache(cache_dir: Path) -> None:

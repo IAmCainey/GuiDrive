@@ -69,3 +69,19 @@ def test_without_at_login_fails_fast_when_offline(env, monkeypatch):
 def test_already_connected_at_login_is_fine(env, monkeypatch):
     monkeypatch.setattr(mount, "is_mounted", lambda p: True)
     assert mount.main(["--at-login", str(env / "mnt")]) == 0
+
+
+def test_stop_at_logout_is_not_an_error(monkeypatch):
+    """libfuse ends with result 8 when a signal (logout, shutdown) stops it."""
+    import guidrive.fs as fs
+
+    def stopped_by_signal(*a, **k):
+        raise RuntimeError(8)
+    monkeypatch.setattr(fs, "FUSE", stopped_by_signal)
+    assert fs.run(object(), "/nowhere") == "stopped"
+
+    def other_failure(*a, **k):
+        raise RuntimeError(4)
+    monkeypatch.setattr(fs, "FUSE", other_failure)
+    with pytest.raises(RuntimeError):
+        fs.run(object(), "/nowhere")
