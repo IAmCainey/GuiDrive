@@ -56,8 +56,8 @@ Download the latest release, then install it. Pacman fetches all the
 dependencies from the official repos:
 
 ```sh
-curl -LO https://github.com/IAmCainey/GuiDrive/releases/download/v0.4.1/guidrive-0.4.1-1-any.pkg.tar.zst
-sudo pacman -U guidrive-0.4.1-1-any.pkg.tar.zst
+curl -LO https://github.com/IAmCainey/GuiDrive/releases/download/v0.5.0/guidrive-0.5.0-1-any.pkg.tar.zst
+sudo pacman -U guidrive-0.5.0-1-any.pkg.tar.zst
 ```
 
 Then open **GuiDrive** from your app menu. New versions are published on the

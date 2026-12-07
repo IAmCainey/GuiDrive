@@ -1,6 +1,6 @@
 pkgbase = guidrive
 	pkgdesc = Mount Google Drive as a folder, with a GTK sign-in app and tray icon
-	pkgver = 0.4.1
+	pkgver = 0.5.0
 	pkgrel = 1
 	url = https://github.com/IAmCainey/GuiDrive
 	arch = any
@@ -19,7 +19,7 @@ pkgbase = guidrive
 	depends = fuse3
 	optdepends = gnome-keyring: store the sign-in token in the keyring
 	optdepends = kwallet: store the sign-in token in KWallet (via its Secret Service API)
-	source = guidrive-0.4.1.tar.gz::https://github.com/IAmCainey/GuiDrive/archive/refs/tags/v0.4.1.tar.gz
-	sha256sums = db567bbc7594550f429f4d4d0cbc9d8d89190e0c6115459d539f9e8f57e7bc3a
+	source = guidrive-0.5.0.tar.gz::https://github.com/IAmCainey/GuiDrive/archive/refs/tags/v0.5.0.tar.gz
+	sha256sums = 74e2d9696da50a229c9ef71a3d6acaf38f9481b31e53a34fc9073f9a668f9a2b
 
 pkgname = guidrive
