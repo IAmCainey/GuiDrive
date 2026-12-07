@@ -197,8 +197,12 @@ class MainWindow(Adw.ApplicationWindow):
         self.location_row.add_suffix(self.location_button)
         drive.add(self.location_row)
 
-        self.autostart_row = Adw.SwitchRow(title="Connect at login",
-                                           active=AUTOSTART_FILE.exists())
+        self.autostart_row = Adw.SwitchRow(
+            title="Start at login",
+            subtitle="Connect Google Drive and show the tray icon when you log in",
+            active=AUTOSTART_FILE.exists())
+        if AUTOSTART_FILE.exists():
+            self._write_autostart()  # keep entries from older versions up to date
         self.autostart_row.connect("notify::active", self._on_autostart_toggled)
         drive.add(self.autostart_row)
 
@@ -775,12 +779,14 @@ class MainWindow(Adw.ApplicationWindow):
             AUTOSTART_FILE.unlink(missing_ok=True)
 
     def _write_autostart(self) -> None:
-        cmd = " ".join(shlex.quote(a) for a in [*mount_command(), str(self.cfg.mount_point)])
+        cmd = " ".join(shlex.quote(a) for a in
+                       [*mount_command(), "--at-login", str(self.cfg.mount_point)])
         AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
         AUTOSTART_FILE.write_text(
             "[Desktop Entry]\n"
             "Type=Application\n"
-            f"Name={APP_NAME} (connect Google Drive)\n"
+            f"Name={APP_NAME}\n"
+            "Comment=Connect Google Drive and show the tray icon\n"
             f"Exec={cmd}\n"
             f"Icon={APP_ID}\n"
             "NoDisplay=true\n"

@@ -23,6 +23,8 @@ Drive appears at `~/GoogleDrive` in every file manager, editor and terminal.
   content goes into the *same* Drive file, so sharing links and version history are kept.
 * **Conflict protection.** If a file was changed on another device while you were editing
   it, your version is saved as `name (conflicted copy …)` instead of overwriting it.
+* **Starts at login.** Turn on **Start at login** and your Drive connects by itself
+  when you log in, with the tray icon, even if the keyring or Wi-Fi take a moment.
 * **Tray icon and notifications.** A system tray icon shows whether Drive is up to
   date, syncing, offline or has a problem. Click it to open the folder. Right-click for
   a menu with Settings and Disconnect. Problems also appear as desktop notifications.
@@ -140,8 +142,9 @@ own client, as described above, and GuiDrive supports that out of the box.
 ```
 
 The mount runs as a separate process. It keeps running after you close the window,
-and it can be started at login (the **Connect at login** switch, or
-`systemctl --user enable --now guidrive-mount`). Logs are written to
+and it can be started at login (the **Start at login** switch, or
+`systemctl --user enable --now guidrive-mount`). At login it waits for your keyring
+to unlock and for the internet, then connects and shows the tray icon. Logs are written to
 `~/.local/state/guidrive/mount.log`.
 
 ## Limitations
