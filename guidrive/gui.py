@@ -234,7 +234,7 @@ class MainWindow(Adw.ApplicationWindow):
         files.add(self.docs_row)
         self.shared_row = Adw.SwitchRow(
             title="Show shared files",
-            subtitle="Adds “Shared with me” and “Shared drives” folders",
+            subtitle="Adds a “Shared with me” folder, and “Shared drives” if you have any",
             active=bool(self.cfg.get("show_shared", True)))
         self.shared_row.connect("notify::active", self._on_show_shared_changed)
         files.add(self.shared_row)

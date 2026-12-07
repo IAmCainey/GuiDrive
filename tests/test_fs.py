@@ -62,7 +62,8 @@ def test_listing_and_names(mounted):
     drive, mp, _ = mounted
     names = set(os.listdir(mp))
     assert {"Documents", "hello.txt", "Budget.gsheet.html", "big.bin",
-            "Shared with me", "Shared drives"} <= names
+            "Shared with me"} <= names
+    assert "Shared drives" not in names  # hidden: this account has no shared drives
     assert "a／b.txt" in names  # "/" in a Drive name
     dups = {n for n in names if n.startswith("dup")}
     assert "dup.txt" in dups and len(dups) == 2

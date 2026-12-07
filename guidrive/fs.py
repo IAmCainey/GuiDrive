@@ -574,6 +574,9 @@ class DriveFS(Operations):
         self.show_shared = show_shared
         self.virtual_ids = ([SHARED_WITH_ME, SHARED_DRIVES] if show_shared else []) + (
             [TRASH] if show_trash else [])
+        # "Shared drives" is only shown when the account has at least one.
+        self._has_shared_drives = True
+        self._drives_checked_at = float("-inf")
         self.pins_provider = pins_provider or (lambda: [])
         self.pin_interval = pin_interval
         self.pinned_ids: set[str] = set()
@@ -660,6 +663,8 @@ class DriveFS(Operations):
                 return
             try:
                 fresh = self._fetch_children(d)
+                if d.id == self.root_id:
+                    self._check_shared_drives()
             except OfflineError:
                 if d.children is not None:
                     return  # serve the stale listing
@@ -710,8 +715,30 @@ class DriveFS(Operations):
                 out.append(node)
         return out
 
+    SHARED_DRIVES_RECHECK = 600  # seconds
+
+    def _check_shared_drives(self) -> None:
+        """Refresh whether the account has any shared drives (at most every 10 minutes)."""
+        if SHARED_DRIVES not in self.virtual_ids:
+            return
+        if time.monotonic() - self._drives_checked_at < self.SHARED_DRIVES_RECHECK:
+            return
+        try:
+            has = bool(self.client.list_drives())
+        except OfflineError:
+            return
+        except Exception as e:  # keep the folder rather than hide it on an API error
+            log.warning("could not list shared drives: %s", e)
+            return
+        self._drives_checked_at = time.monotonic()
+        if has != self._has_shared_drives:
+            self._has_shared_drives = has
+            self._mark_stale(SHARED_DRIVES)
+
     def _add_virtual_dirs(self, root: Node) -> None:
         for vid in self.virtual_ids:
+            if vid == SHARED_DRIVES and not self._has_shared_drives:
+                continue
             vname = VIRTUAL_NAMES[vid]
             clash = root.children.pop(vname, None)
             if clash:  # a real folder with the same name gets a suffix

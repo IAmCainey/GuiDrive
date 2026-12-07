@@ -37,6 +37,21 @@ def test_shared_with_me_and_shared_drives(tmp_path):
         _unmount(mp, t)
 
 
+def test_shared_drives_folder_appears_when_a_drive_is_added(tmp_path, monkeypatch):
+    from guidrive import fs as gfs
+    monkeypatch.setattr(gfs.DriveFS, "SHARED_DRIVES_RECHECK", 0)  # no 10-minute wait
+    drive = FakeDrive()
+    mp, t = _mount(tmp_path, drive, dir_ttl=0.2)
+    try:
+        assert "Shared drives" not in os.listdir(mp)
+        assert not (mp / "Shared drives").exists()
+        drive.add_shared_drive("Engineering")
+        _wait(lambda: "Shared drives" in os.listdir(mp))
+        assert os.listdir(mp / "Shared drives") == ["Engineering"]
+    finally:
+        _unmount(mp, t)
+
+
 def test_real_folder_named_like_virtual_one(tmp_path):
     drive = FakeDrive()
     drive.add_folder("Shared with me")

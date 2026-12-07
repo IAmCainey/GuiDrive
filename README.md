@@ -13,7 +13,7 @@ Drive appears at `~/GoogleDrive` in every file manager, editor and terminal.
   Edits are uploaded when the file is closed. Deleting moves items to the Drive trash.
 * **Stays in sync.** Changes made on other devices appear within about 30 s,
   through the Drive changes feed.
-* **Shared with me and Shared drives** appear as folders at the top level. You can turn them off.
+* **Shared with me and Shared drives** appear as folders at the top level ("Shared drives" only if your account has any). You can turn them off.
 * **Safe saving.** Office and editor lock and temp files stay on your computer. When an
   app saves by writing a temp file and renaming it over the original, the new
   content goes into the *same* Drive file, so sharing links and version history are kept.
