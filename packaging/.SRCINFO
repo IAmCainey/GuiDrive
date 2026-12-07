@@ -20,6 +20,6 @@ pkgbase = guidrive
 	optdepends = gnome-keyring: store the sign-in token in the keyring
 	optdepends = kwallet: store the sign-in token in KWallet (via its Secret Service API)
 	source = guidrive-0.4.1.tar.gz::https://github.com/IAmCainey/GuiDrive/archive/refs/tags/v0.4.1.tar.gz
-	sha256sums = fc7a7c88ae9eb4767ea8cfdc57fe36209a740d220d361b859d323195bb61823c
+	sha256sums = db567bbc7594550f429f4d4d0cbc9d8d89190e0c6115459d539f9e8f57e7bc3a
 
 pkgname = guidrive
