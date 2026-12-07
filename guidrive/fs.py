@@ -84,6 +84,11 @@ def is_local_only_name(name: str) -> bool:
     return any(fnmatch.fnmatchcase(name, pat) for pat in LOCAL_ONLY_PATTERNS)
 
 
+def is_trash_dir_name(name: str) -> bool:
+    """File managers' trash folders at the top of a drive (freedesktop.org trash spec)."""
+    return name == ".Trash" or fnmatch.fnmatchcase(name, ".Trash-*")
+
+
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat()
 
@@ -97,7 +102,7 @@ class Node:
                  "md5", "revision", "link", "can_edit", "parent", "children", "listed_at",
                  "writers", "dirty", "local_size", "pending_mtime", "base_revision",
                  "virtual", "local_only", "drive_root", "unlinked", "formats", "export_size",
-                 "meta", "in_trash")
+                 "meta", "in_trash", "unborn", "pending_ops")
 
     def __init__(self, meta: dict, formats: dict | None = None, *, virtual: bool = False,
                  local_only: bool = False, drive_root: bool = False):
@@ -120,6 +125,9 @@ class Node:
         self.formats = formats or {}
         self.export_size: int | None = None
         self.in_trash = False
+        # Created on this computer with a pre-generated id; Drive creates it on first upload.
+        self.unborn = False
+        self.pending_ops = 0  # queued renames/moves not yet applied on Drive
         self.update(meta)
 
     def update(self, meta: dict) -> None:
@@ -442,6 +450,8 @@ class Status:
         self.client = client
         self.lock = threading.Lock()
         self.uploading: dict[str, list] = {}     # node id -> [title, sent, total]
+        self.queued: set[str] = set()            # node ids waiting for an upload slot
+        self.pending_changes = 0                 # renames/moves waiting to reach Drive
         self.pins: dict[str, dict] = {}          # pinned path -> progress report
         self.failed: dict[str, tuple[str, str]] = {}  # node id -> (title, error)
         self.conflicts: deque[dict] = deque(maxlen=20)
@@ -479,6 +489,8 @@ class Status:
                 "uploading": sorted(u[0] for u in self.uploading.values()),
                 "upload_sent": sum(u[1] for u in self.uploading.values()),
                 "upload_total": sum(u[2] for u in self.uploading.values()),
+                "upload_queued": len(self.queued - self.uploading.keys()),
+                "pending_changes": self.pending_changes,
                 "pins": [dict(v, path=k) for k, v in sorted(self.pins.items())],
                 "failed": [{"name": n, "error": e} for n, e in self.failed.values()],
                 "conflicts": list(self.conflicts),
@@ -594,6 +606,15 @@ class DriveFS(Operations):
         self.status = Status(status_path, client)
         self.uid, self.gid = os.getuid(), os.getgid()
         self._prefetch = ThreadPoolExecutor(max_workers=4, thread_name_prefix="prefetch")
+        # Uploads run here, not in FUSE threads, so copying many files never waits on them.
+        self._uploads = ThreadPoolExecutor(max_workers=self.UPLOAD_WORKERS,
+                                           thread_name_prefix="upload")
+        # Renames and moves reach Drive in order, one at a time, after they happen locally.
+        self._meta_ops = ThreadPoolExecutor(max_workers=1, thread_name_prefix="changes-out")
+        self._retired_trash_dirs: set[str] = set()  # Drive folders named .Trash-*, trashed
+        self._id_pool: list[str] = []  # pre-generated Drive file ids for new files
+        self._id_lock = threading.Lock()
+        self._id_wake = threading.Event()
         self._stop = threading.Event()
         self._quota: tuple[float, dict] = (0.0, {})
 
@@ -627,10 +648,14 @@ class DriveFS(Operations):
         threading.Thread(target=self._status_loop, name="status", daemon=True).start()
         threading.Thread(target=self._pin_loop, name="pins", daemon=True).start()
         threading.Thread(target=self._tree_save_loop, name="tree-save", daemon=True).start()
+        threading.Thread(target=self._id_loop, name="file-ids", daemon=True).start()
 
     def destroy(self, path):
         self._stop.set()
         self._prefetch.shutdown(wait=False, cancel_futures=True)
+        self._uploads.shutdown(wait=False, cancel_futures=True)
+        self._id_wake.set()
+        self._meta_ops.shutdown(wait=True)  # apply queued renames/moves before leaving
         # Last-chance upload of anything still dirty.
         for node in list(self.nodes.values()):
             if node.dirty and not node.local_only:
@@ -656,6 +681,12 @@ class DriveFS(Operations):
         return not self.client.online and time.monotonic() - self.client.last_offline < 30
 
     def _ensure_listed(self, d: Node) -> None:
+        if d.local_only:  # exists only on this computer: nothing to fetch
+            with self.tree_lock:
+                if d.children is None:
+                    d.children = {}
+                d.listed_at = float("inf")
+            return
         if self._fresh(d):
             return
         with self._list_locks[d.id]:
@@ -675,10 +706,12 @@ class DriveFS(Operations):
                 for cid in (d.children or {}).values():
                     child = self.nodes.get(cid)
                     if child and cid not in seen and not child.virtual and (
-                            child.local_only or child.dirty or child.writers):
+                            child.local_only or child.dirty or child.writers or child.unborn
+                            or child.pending_ops):
                         fresh.append(child)
                 d.children = self._assign_names(fresh, d.id)
                 if d.id == self.root_id:
+                    self._retire_trash_dirs(d)
                     self._add_virtual_dirs(d)
                 d.listed_at = time.monotonic()
 
@@ -699,6 +732,11 @@ class DriveFS(Operations):
         with self.tree_lock:
             for meta in items:
                 node = self.nodes.get(meta["id"])
+                if node is not None and node.pending_ops:
+                    # Renamed or moved here, not on Drive yet: keep where it is locally.
+                    if node.parent == d.id:
+                        out.append(node)
+                    continue
                 if node is None:
                     node = self.nodes[meta["id"]] = self._new_node(
                         meta, drive_root=d.id == SHARED_DRIVES)
@@ -734,6 +772,24 @@ class DriveFS(Operations):
         if has != self._has_shared_drives:
             self._has_shared_drives = has
             self._mark_stale(SHARED_DRIVES)
+
+    def _retire_trash_dirs(self, root: Node) -> None:
+        """Older versions uploaded file managers' trash folders: move them to Drive's trash.
+
+        From now on such folders exist only on this computer, and moving a file into
+        one puts the file in Google Drive's trash."""
+        for name, cid in list(root.children.items()):
+            node = self.nodes.get(cid)
+            if node is None or not is_trash_dir_name(name) or node.local_only or not node.is_dir:
+                continue
+            del root.children[name]
+            if cid in self._retired_trash_dirs:
+                continue
+            self._retired_trash_dirs.add(cid)
+            node.parent = None
+            log.info("moving the old %s folder to Google Drive's trash", name)
+            self._queue_drive_change(node, lambda n=node: self._trash_op(n), [TRASH],
+                                     "move to the trash")
 
     def _add_virtual_dirs(self, root: Node) -> None:
         for vid in self.virtual_ids:
@@ -826,12 +882,30 @@ class DriveFS(Operations):
             node.unlinked = True
             return
         self.cache.drop(node.id)
-        if node.local_only:
+        if node.local_only or node.unborn:
             with self.tree_lock:
                 self.nodes.pop(node.id, None)
 
     def _remove(self, node: Node) -> None:
         """Delete: to the Drive trash normally, permanently when already in the trash."""
+        if not node.local_only and not node.unborn and self._under_local_dir(node):
+            # Emptying the file manager's trash: it stays in Google Drive's trash (which
+            # empties itself after 30 days), so nothing is lost by accident.
+            self._forget(node)
+            return
+        with self.tree_lock:
+            unborn = node.unborn
+            if unborn:
+                node.dirty = False  # a queued upload then does nothing
+        if unborn:
+            if self._upload_lock[node.id].locked():
+                # Being created on Drive right now: keep the data for that upload,
+                # which trashes the file when it finishes.
+                self._detach(node)
+                node.unlinked = True
+            else:  # never reached Drive: nothing to do there
+                self._forget(node)
+            return
         if node.in_trash:
             self.client.delete(node.id)
         elif not node.local_only:
@@ -843,6 +917,78 @@ class DriveFS(Operations):
         node = self.nodes.get(node_id)
         if node is not None:
             node.listed_at = float("-inf")
+
+    # -- new files without a round trip ---------------------------------------
+
+    UPLOAD_WORKERS = 4
+    ID_POOL_LOW, ID_BATCH = 50, 200
+
+    def _id_loop(self) -> None:
+        """Keep a pool of pre-generated file ids so creating a file needs no network."""
+        while not self._stop.is_set():
+            with self._id_lock:
+                need = len(self._id_pool) < self.ID_POOL_LOW
+            wait = 60
+            if need:
+                try:
+                    ids = self.client.generate_ids(self.ID_BATCH)
+                    with self._id_lock:
+                        self._id_pool.extend(ids)
+                except OfflineError:
+                    wait = 30
+                except Exception as e:  # files are then created the slower way
+                    log.warning("could not pre-generate file ids: %s", e)
+                    wait = 600
+            self._id_wake.wait(wait)
+            self._id_wake.clear()
+
+    def _take_id(self, parent: Node) -> str | None:
+        if self._in_shared_drive(parent):
+            return None  # keep shared drives on the simple, always-supported path
+        with self._id_lock:
+            fid = self._id_pool.pop() if self._id_pool else None
+            low = len(self._id_pool) < self.ID_POOL_LOW
+        if low:
+            self._id_wake.set()
+        return fid
+
+    def _in_shared_drive(self, node: Node | None) -> bool:
+        while node is not None:
+            if node.drive_root or node.id == SHARED_DRIVES:
+                return True
+            node = self.nodes.get(node.parent) if node.parent else None
+        return False
+
+    def _new_unborn(self, fid: str, title: str, mime: str) -> Node:
+        now = _now_iso()
+        node = self._new_node({"id": fid, "name": title, "mimeType": mime, "size": "0",
+                               "modifiedTime": now, "createdTime": now,
+                               "capabilities": {"canEdit": True}})
+        node.unborn = True
+        node.dirty = True
+        node.meta = None  # nothing from Drive yet (also keeps it out of tree.json)
+        return node
+
+    def _under_local_dir(self, node: Node | None) -> bool:
+        """True inside a folder that exists only on this computer (e.g. .Trash-1000)."""
+        while node is not None:
+            if node.local_only and node.is_dir:
+                return True
+            node = self.nodes.get(node.parent) if node.parent else None
+        return False
+
+    def _resolve_here(self, path: str) -> Node:
+        """Resolve `path` and make sure the node records that folder as its parent.
+
+        A trashed item can appear in both the file manager's trash and the Trash folder."""
+        node = self._resolve(path)
+        parent_path, _, name = path.rstrip("/").rpartition("/")
+        if node.id != self.root_id:
+            parent = self._resolve(parent_path or "/")
+            with self.tree_lock:
+                if node.parent != parent.id and (parent.children or {}).get(name) == node.id:
+                    node.parent, node.name = parent.id, name
+        return node
 
     def _writable_parent(self, parent: Node) -> None:
         if parent.virtual or parent.in_trash:
@@ -918,15 +1064,24 @@ class DriveFS(Operations):
                 node.dirty = False  # writes during the upload set it again
                 mtime = node.pending_mtime
                 base = node.base_revision
+                parent = self.nodes.get(node.parent or "")
+                unborn, title = node.unborn, node.title
+            if unborn and (node.unlinked or parent is None):
+                return  # deleted before it ever reached Drive
             total = entry.size
             self.status.set_upload(node.id, node.title, 0, total)
             try:
                 if base and self._has_conflict(node, base):
                     self._save_conflicted_copy(node, entry)
                     return
-                meta = self.client.upload(
-                    node.id, str(entry.data_path), modified_ns=mtime,
-                    progress=lambda sent, size: self.status.set_upload(node.id, node.title, sent, size))
+                progress = lambda sent, size: self.status.set_upload(node.id, title, sent, size)  # noqa: E731
+                if unborn:
+                    meta = self.client.upload_new(node.id, title, parent.drive_id, node.mime,
+                                                  str(entry.data_path), modified_ns=mtime,
+                                                  progress=progress)
+                else:
+                    meta = self.client.upload(node.id, str(entry.data_path), modified_ns=mtime,
+                                              progress=progress)
             except Exception:
                 with self.tree_lock:
                     node.dirty = True
@@ -934,14 +1089,27 @@ class DriveFS(Operations):
             finally:
                 self.status.end_upload(node.id)
             with self.tree_lock:
+                node.unborn = False
+                wanted_title = node.title  # may have been renamed during the upload
                 node.update(meta)
+                if unborn:
+                    node.title = wanted_title
                 node.base_revision = node.revision
+                late_mtime = node.pending_mtime if node.pending_mtime != mtime else None
                 if not node.dirty:
                     node.pending_mtime = None
                     entry.mark_version(node.version, node.size)
                     if not node.writers:
                         node.local_size = None
             log.info("uploaded %s (%d bytes)", node.title, node.size)
+            if unborn:
+                self._after_first_upload(node, title, parent)
+            if late_mtime and not node.dirty:
+                # The modification time was set while uploading (e.g. by a copy tool).
+                meta = self.client.update(node.id, modified_ns=late_mtime)
+                with self.tree_lock:
+                    if not (node.dirty or node.writers):
+                        node.update(meta)
 
     def _has_conflict(self, node: Node, base_revision: str) -> bool:
         remote = self.client.get(node.id)
@@ -972,6 +1140,31 @@ class DriveFS(Operations):
         notify(f"“{node.title}” was changed elsewhere",
                f"Your version was saved as “{title}” so nothing is lost.")
 
+    def _after_first_upload(self, node: Node, sent_title: str, sent_parent: Node) -> None:
+        """Apply deletes and renames made while a new file was being created on Drive."""
+        with self.tree_lock:
+            deleted = node.unlinked or self.nodes.get(node.id) is not node
+            parent = self.nodes.get(node.parent or "")
+            title = node.title
+        if deleted:
+            self.client.trash(node.id)
+            self._mark_stale(TRASH)
+            if not self._open_handles(node):
+                self.cache.drop(node.id)
+                with self.tree_lock:
+                    if self.nodes.get(node.id) is node:
+                        self.nodes.pop(node.id)
+            return
+        moved = parent is not None and parent.id != sent_parent.id
+        if title != sent_title or moved:
+            meta = self.client.update(
+                node.id, name=title if title != sent_title else None,
+                add_parent=parent.drive_id if moved else None,
+                remove_parent=sent_parent.drive_id if moved else None)
+            with self.tree_lock:
+                if not (node.dirty or node.writers):
+                    node.update(meta)
+
     def _upload_with_retry(self, node: Node, attempt: int = 0) -> None:
         try:
             self._upload(node)
@@ -993,13 +1186,26 @@ class DriveFS(Operations):
                 self.status.failed.pop(node.id, None)
 
     def _upload_in_background(self, node: Node) -> None:
-        threading.Thread(target=self._upload_with_retry, args=(node,), daemon=True).start()
+        with self.status.lock:
+            if node.id in self.status.queued:
+                return  # already waiting; it uploads the latest content anyway
+            self.status.queued.add(node.id)
+
+        def run() -> None:
+            with self.status.lock:
+                self.status.queued.discard(node.id)
+            self._upload_with_retry(node)
+        try:
+            self._uploads.submit(run)
+        except RuntimeError:  # shutting down: upload now
+            run()
 
     # -- stat ----------------------------------------------------------------
 
     def _stat(self, node: Node) -> dict:
         if node.is_dir:
-            mode = stat.S_IFDIR | (0o555 if node.virtual and node.id != TRASH else 0o755)
+            mode = stat.S_IFDIR | (0o555 if node.virtual and node.id != TRASH
+                                   else 0o700 if node.local_only else 0o755)
         elif node.read_only:
             mode = stat.S_IFREG | 0o444
         else:
@@ -1049,7 +1255,7 @@ class DriveFS(Operations):
             if node is not None:
                 if node.parent:
                     stale.add(node.parent)
-                busy = node.dirty or node.writers or node.is_local
+                busy = node.dirty or node.writers or node.is_local or node.pending_ops
                 if not removed and meta and not busy:
                     old_version = node.version
                     node.update(meta)
@@ -1183,7 +1389,7 @@ class DriveFS(Operations):
             self._forget(node)
             return 0
         if upload:
-            self._upload_with_retry(node)
+            self._upload_in_background(node)
         elif not (node.is_local or node.dirty or node.writers) and not self._open_handles(node):
             self.cache.forget(node.id)  # keep the data, release the file descriptor
         self.cache.evict(self._protected_ids())
@@ -1210,10 +1416,12 @@ class DriveFS(Operations):
         if self._lookup(parent, name) is not None:
             raise FuseOSError(errno.EEXIST)
         mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
-        if is_local_only_name(name):
+        if is_local_only_name(name) or self._under_local_dir(parent):
             node = self._new_node({"id": f"local-{uuid.uuid4().hex}", "name": drive_title(name),
                                    "mimeType": mime, "modifiedTime": _now_iso()},
                                   local_only=True)
+        elif (fid := self._take_id(parent)) is not None:
+            node = self._new_unborn(fid, drive_title(name), mime)
         else:
             node = self._new_node(self.client.create(drive_title(name), parent.drive_id, mime))
             node.base_revision = node.revision
@@ -1270,6 +1478,16 @@ class DriveFS(Operations):
         self._writable_parent(parent)
         if self._lookup(parent, name) is not None:
             raise FuseOSError(errno.EEXIST)
+        if self._under_local_dir(parent) or (parent.id == self.root_id
+                                             and is_trash_dir_name(name)):
+            # The file manager's trash folder (and anything in it): this computer only.
+            node = self._new_node({"id": f"local-{uuid.uuid4().hex}", "name": name,
+                                   "mimeType": FOLDER_MIME, "modifiedTime": _now_iso()},
+                                  local_only=True)
+            node.children = {}
+            node.listed_at = float("inf")
+            self._attach(parent, name, node)
+            return 0
         node = self._new_node(self.client.create_folder(drive_title(name), parent.drive_id))
         node.children = {}
         node.listed_at = time.monotonic()
@@ -1278,7 +1496,7 @@ class DriveFS(Operations):
 
     @_translate_errors
     def unlink(self, path):
-        node = self._resolve(path)
+        node = self._resolve_here(path)
         if node.is_dir:
             raise FuseOSError(errno.EISDIR)
         self._remove(node)
@@ -1286,20 +1504,21 @@ class DriveFS(Operations):
 
     @_translate_errors
     def rmdir(self, path):
-        node = self._resolve(path)
+        node = self._resolve_here(path)
         if not node.is_dir:
             raise FuseOSError(errno.ENOTDIR)
         if node.id == self.root_id or node.virtual or node.drive_root:
             raise FuseOSError(errno.EACCES if node.id != self.root_id else errno.EBUSY)
-        self._ensure_listed(node)
-        if node.children:
-            raise FuseOSError(errno.ENOTEMPTY)
+        if node.local_only or not self._under_local_dir(node):
+            self._ensure_listed(node)
+            if node.children:
+                raise FuseOSError(errno.ENOTEMPTY)
         self._remove(node)
         return 0
 
     @_translate_errors
     def rename(self, old, new):
-        node = self._resolve(old)
+        node = self._resolve_here(old)
         if node.id == self.root_id:
             raise FuseOSError(errno.EBUSY)
         if node.virtual or node.drive_root:
@@ -1323,7 +1542,7 @@ class DriveFS(Operations):
         existing = self._lookup(new_parent, new_name)
         if existing is not None and existing.id == node.id:
             return 0
-        to_local_name = is_local_only_name(new_name)
+        to_local_name = is_local_only_name(new_name) or self._under_local_dir(new_parent)
 
         if existing is not None:
             if existing.is_dir and not node.is_dir:
@@ -1343,6 +1562,16 @@ class DriveFS(Operations):
                     raise FuseOSError(errno.ENOTEMPTY)
             self._remove(existing)
 
+        if node.unborn and not (to_local_name and self._upload_lock[node.id].locked()):
+            # Not on Drive yet: the upload uses the new name (or fixes it up afterwards).
+            self._detach(node)
+            with self.tree_lock:
+                node.title = drive_title(new_name)
+                if to_local_name and node.unborn:  # e.g. renamed to "x.part": keep it local
+                    node.unborn, node.local_only = False, True
+            self._attach(new_parent, new_name, node)
+            return 0
+
         if node.local_only:
             if to_local_name:
                 self._detach(node)
@@ -1352,27 +1581,109 @@ class DriveFS(Operations):
                 self._promote(node, new_parent, new_name)
             return 0
 
+        if self._under_local_dir(new_parent):
+            # Moved into the file manager's trash (.Trash-1000): Google Drive's trash.
+            if node.virtual or node.drive_root:
+                raise FuseOSError(errno.EACCES)
+            self._detach(node)
+            with self.tree_lock:
+                node.in_trash = True
+                if node.is_dir:
+                    node.children = None
+            self._attach(new_parent, new_name, node)
+            stale = [p.id for p in (old_parent,) if p is not None] + [TRASH]
+            self._queue_drive_change(node, lambda: self._trash_op(node), stale,
+                                     "move to the trash")
+            return 0
+
         title = drive_title(new_name)
         suffix = node.display_suffix()
         if suffix and title.endswith(suffix):
             title = title[: -len(suffix)]
-        meta = self.client.update(
-            node.id,
-            name=title if title != node.title else None,
-            add_parent=new_parent.drive_id if moving else None,
-            remove_parent=old_parent.drive_id if moving and old_parent else None,
-        )
+        change = {"name": title if title != node.title else None,
+                  "add_parent": new_parent.drive_id if moving else None,
+                  "remove_parent": old_parent.drive_id if moving and old_parent else None}
+        if not node.can_edit:
+            # Might be refused: ask Drive first so the error reaches the program.
+            meta = self.client.update(node.id, **change)
+            self._detach(node)
+            with self.tree_lock:
+                if not (node.dirty or node.writers):
+                    node.update(meta)
+                else:
+                    node.title = meta.get("name", title)
+            self._attach(new_parent, new_name, node)
+            return 0
+        # Done locally now; Drive is updated in the background, in order.
         self._detach(node)
         with self.tree_lock:
-            if not (node.dirty or node.writers):
-                node.update(meta)
-            else:
-                node.title = meta.get("name", title)
+            node.title = title
         self._attach(new_parent, new_name, node)
+        stale = [p.id for p in (old_parent, new_parent) if p is not None]
+        self._queue_drive_change(node, lambda: self.client.update(node.id, **change), stale,
+                                 "move or rename")
         return 0
+
+    def _trash_op(self, node: Node) -> dict:
+        with self._upload_lock[node.id]:  # a new file must reach Drive before it is trashed
+            self.client.trash(node.id)
+        return {}
+
+    def _queue_drive_change(self, node: Node, op, stale: list[str], what: str) -> None:
+        """Run `op` (which changes `node` on Drive) in the background, after earlier ones."""
+        with self.tree_lock:
+            node.pending_ops += 1
+            self.status.pending_changes += 1
+        try:
+            self._meta_ops.submit(self._apply_drive_change, node, op, stale, what)
+        except RuntimeError:  # shutting down
+            self._apply_drive_change(node, op, stale, what)
+
+    def _apply_drive_change(self, node: Node, op, stale: list[str], what: str) -> None:
+        attempt = 0
+        meta = None
+        try:
+            while True:
+                try:
+                    meta = op()
+                    break
+                except OfflineError:
+                    if self._stop.wait(15):
+                        log.error("unmounted while offline; not moved on Drive: %s", node.title)
+                        return
+                except Exception as e:
+                    if isinstance(e, DriveError) and e.status and 400 <= e.status < 500 \
+                            and e.status != 429:
+                        log.error("could not %s %s: %s", what, node.title, e)
+                        notify(f"Couldn’t {what} “{node.title}”",
+                               "Google Drive refused the change.")
+                        meta = None
+                        break
+                    attempt += 1
+                    if attempt > 5 or self._stop.wait(min(60, 2 ** attempt)):
+                        log.error("could not %s %s: %s", what, node.title, e)
+                        meta = None
+                        break
+            with self.tree_lock:
+                if meta and node.pending_ops == 1 and not (
+                        node.dirty or node.writers or node.is_local):
+                    node.update(meta)
+        finally:
+            with self.tree_lock:
+                node.pending_ops -= 1
+                self.status.pending_changes -= 1
+                if meta is None and node.pending_ops == 0:
+                    for pid in stale:  # show Drive's actual state again
+                        self._mark_stale(pid)
 
     def _rename_trash(self, node: Node, new_parent: Node, new_name: str) -> int:
         """Moves into the Trash folder trash an item; moves out of it restore the item."""
+        if self._under_local_dir(new_parent):  # rearranging the file manager's trash
+            self._detach(node)
+            self._attach(new_parent, new_name, node)
+            return 0
+        if node.pending_ops:  # e.g. still being moved to the trash: finish that first
+            self._meta_ops.submit(lambda: None).result()
         if new_parent.id == TRASH and not node.in_trash:
             if node.virtual or node.drive_root:
                 raise FuseOSError(errno.EACCES)
@@ -1428,15 +1739,21 @@ class DriveFS(Operations):
     def _promote(self, node: Node, parent: Node, name: str) -> None:
         """A local-only file was renamed to a normal name: create it on Drive."""
         self._writable_parent(parent)
-        meta = self.client.create(drive_title(name), parent.drive_id, node.mime)
+        fid = self._take_id(parent)
+        meta = None if fid else self.client.create(drive_title(name), parent.drive_id, node.mime)
         self._detach(node)
         old_id = node.id
         with self.tree_lock:
             self.nodes.pop(old_id, None)
-            node.id = node.drive_id = meta["id"]
+            node.id = node.drive_id = fid or meta["id"]
             node.local_only = False
-            node.update(meta)
-            node.base_revision = node.revision
+            if meta is not None:
+                node.update(meta)
+                node.base_revision = node.revision
+            else:  # created on Drive by its first upload
+                node.unborn = True
+                node.title = drive_title(name)
+                node.meta = None
             node.dirty = True
             self.nodes[node.id] = node
             for h in self.handles.values():
@@ -1458,7 +1775,8 @@ class DriveFS(Operations):
             node.mtime = mtime
             return 0
         with self.tree_lock:
-            busy = node.dirty or node.writers
+            busy = (node.dirty or node.writers or node.unborn
+                    or self._upload_lock[node.id].locked())
             if busy:
                 node.pending_mtime = mtime
         if not busy:
@@ -1578,7 +1896,8 @@ class DriveFS(Operations):
                 "meta": n.meta, "drive_id": n.drive_id, "name": n.name, "parent": n.parent,
                 "children": n.children, "virtual": n.virtual, "drive_root": n.drive_root,
                 "in_trash": n.in_trash,
-            } for n in self.nodes.values() if not n.local_only and n.meta is not None]
+            } for n in self.nodes.values()
+                if not n.local_only and not n.unborn and n.meta is not None]
             data = {"version": 1, "root_id": self.root_id, "nodes": nodes}
         try:
             tmp = self.tree_path.with_suffix(".tmp")

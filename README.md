@@ -11,6 +11,10 @@ Drive appears at `~/GoogleDrive` in every file manager, editor and terminal.
   size limit you set, so files you open again load instantly.
 * **Read and write.** Create, edit, rename, move and delete files and folders.
   Edits are uploaded when the file is closed. Deleting moves items to the Drive trash.
+* **Fast copying and moving.** New files, renames and moves happen on your computer
+  instantly. Uploads and changes reach Google Drive in the background, in order,
+  so copying a folder of hundreds of files finishes at disk speed. The tray icon shows
+  what is still on its way.
 * **Stays in sync.** Changes made on other devices appear within about 30 s,
   through the Drive changes feed.
 * **Shared with me and Shared drives** appear as folders at the top level ("Shared drives" only if your account has any). You can turn them off.
@@ -34,6 +38,10 @@ Drive appears at `~/GoogleDrive` in every file manager, editor and terminal.
 * **Trash folder.** Your Drive trash appears as `Trash`. Move an item out of it to
   restore it, or delete it there to remove it permanently. Moving something into
   `Trash` trashes it. You can turn the folder off.
+* **Works with your file manager's trash.** Pressing Delete in Dolphin, Nautilus and
+  others puts the item in Google Drive's trash, and restoring it from the file
+  manager's trash restores it on Drive. Emptying the file manager's trash leaves items
+  in Google Drive's trash, which Google empties after 30 days.
 * **Google Docs, Sheets and Slides** appear as small `.gdoc.html`-style links that
   open in the browser, or, if you prefer, as read-only `.docx/.xlsx/.pptx` or
   `.odt/.ods/.odp` exports.

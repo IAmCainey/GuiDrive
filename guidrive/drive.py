@@ -81,7 +81,7 @@ class DriveClient:
         s = getattr(self._local, "session", None)
         if s is None:
             s = self._local.session = requests.Session()
-            s.headers["User-Agent"] = "GuiDrive/0.4 (+https://github.com/IAmCainey/GuiDrive)"
+            s.headers["User-Agent"] = "GuiDrive/0.5 (+https://github.com/IAmCainey/GuiDrive)"
         return s
 
     def request(self, method: str, url: str, *, ok=(200,), retries: int = 6,
@@ -260,11 +260,33 @@ class DriveClient:
         """Replace a file's content with the local file at `path` (resumable upload).
 
         `progress(sent_bytes, total_bytes)` is called as chunks are acknowledged."""
-        size = os.path.getsize(path)
         meta: dict = {}
         if modified_ns is not None:
             meta["modifiedTime"] = format_time_ns(modified_ns)
-        r = self.request("PATCH", f"{UPLOAD_API}/files/{file_id}", json=meta, params={
+        return self._resumable("PATCH", f"{UPLOAD_API}/files/{file_id}", meta, path, progress)
+
+    def upload_new(self, file_id: str, name: str, parent_id: str, mime_type: str, path: str,
+                   modified_ns: int | None = None, progress=None) -> dict:
+        """Create a file with a pre-generated id (see generate_ids) and upload its content."""
+        meta: dict = {"id": file_id, "name": name, "parents": [parent_id], "mimeType": mime_type}
+        if modified_ns is not None:
+            meta["modifiedTime"] = format_time_ns(modified_ns)
+        try:
+            return self._resumable("POST", f"{UPLOAD_API}/files", meta, path, progress)
+        except DriveError as e:
+            if e.status != 409:
+                raise
+            # Already created by an earlier attempt whose reply was lost: update it instead.
+            return self.upload(file_id, path, modified_ns, progress)
+
+    def generate_ids(self, count: int = 100) -> list[str]:
+        """File ids to create files with later, so new files need no round trip up front."""
+        return self.request("GET", f"{API}/files/generateIds", params={
+            "count": count, "space": "drive", "type": "files"}).json()["ids"]
+
+    def _resumable(self, method: str, url: str, meta: dict, path: str, progress) -> dict:
+        size = os.path.getsize(path)
+        r = self.request(method, url, json=meta, params={
             "uploadType": "resumable", "fields": FILE_FIELDS, "supportsAllDrives": "true"},
             headers={"X-Upload-Content-Length": str(size)})
         session_url = r.headers["Location"]

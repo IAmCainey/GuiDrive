@@ -138,13 +138,19 @@ def describe(status: dict) -> tuple[str, str]:
         return "error", f"Couldn’t upload {what}, retrying"
     if not status.get("online", True):
         return "offline", "Offline: showing cached files"
-    if uploading:
-        what = uploading[0] if len(uploading) == 1 else f"{len(uploading)} files"
+    queued = status.get("upload_queued", 0)
+    if uploading or queued:
+        n = len(uploading) + queued
+        what = uploading[0] if n == 1 and uploading else f"{n} files"
         sent, total = status.get("upload_sent", 0), status.get("upload_total", 0)
-        if total >= 1_000_000:  # show progress for anything bigger than ~1 MB
+        if n == 1 and total >= 1_000_000:  # progress for one file bigger than ~1 MB
             pct = min(100, int(sent * 100 / total))
             return "sync", f"Uploading {what}: {pct}% ({human_bytes(sent)} of {human_bytes(total)})"
         return "sync", f"Uploading {what}…"
+    changes = status.get("pending_changes", 0)
+    if changes:
+        what = "1 change" if changes == 1 else f"{changes} changes"
+        return "sync", f"Saving {what} to Google Drive…"
     ready, total = pin_progress(status)
     if ready < total:
         return "sync", f"Making files available offline: {ready} of {total}"

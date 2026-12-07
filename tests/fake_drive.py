@@ -8,7 +8,7 @@ import threading
 import time
 from datetime import datetime, timezone
 
-from guidrive.drive import FOLDER_MIME, NotFound, OfflineError, format_time_ns
+from guidrive.drive import FOLDER_MIME, DriveError, NotFound, OfflineError, format_time_ns
 
 
 def _now() -> str:
@@ -27,6 +27,9 @@ class FakeDrive:
         self.drives: dict[str, dict] = {}
         self.deleted: list[str] = []
         self.upload_delay = 0.0
+        self.create_calls: list[str] = []
+        self.generate_ids_enabled = True
+        self.generated = 0  # ids handed out by generate_ids
         self.online = True
         self.last_offline = 0.0
         self.offline = False
@@ -127,8 +130,26 @@ class FakeDrive:
     def export(self, fid, mime):
         return self.exports[self.files[fid]["mimeType"]]
 
+    def generate_ids(self, count=100):
+        self._net()
+        if not self.generate_ids_enabled:
+            raise DriveError("generateIds: HTTP 403 forbidden", 403)
+        with self.lock:
+            self.generated += count
+            return [f"g{next(self.ids):07d}" for _ in range(count)]
+
+    def upload_new(self, fid, name, parent_id, mime_type, path, modified_ns=None, progress=None):
+        self._net()
+        with self.lock:
+            if fid in self.files:
+                raise DriveError("already exists", 409)
+            self.create_calls.append(name)
+            self._add({"id": fid, "name": name, "parents": [parent_id], "mimeType": mime_type})
+        return self.upload(fid, path, modified_ns, progress)
+
     def create(self, name, parent_id, mime_type=None):
         with self.lock:
+            self.create_calls.append(name)
             fid = f"n{next(self.ids):07d}"
             return dict(self._add({"id": fid, "name": name, "parents": [parent_id],
                                    "mimeType": mime_type or "application/octet-stream"}))

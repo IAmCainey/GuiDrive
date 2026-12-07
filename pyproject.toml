@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "guidrive"
-version = "0.4.1"
+version = "0.5.0"
 description = "Mount Google Drive as a folder on Linux, with a GTK sign-in app"
 readme = "README.md"
 license = "MIT"
