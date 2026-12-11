@@ -2,7 +2,7 @@
 pkgname=guidrive
 _repo=GuiDrive
 _appid=io.github.IAmCainey.GuiDrive
-pkgver=0.5.2
+pkgver=0.5.3
 pkgrel=1
 pkgdesc="Mount Google Drive as a folder, with a GTK sign-in app and tray icon"
 arch=('any')
@@ -14,7 +14,7 @@ makedepends=('python-build' 'python-installer' 'python-setuptools' 'python-wheel
 optdepends=('gnome-keyring: store the sign-in token in the keyring'
             'kwallet: store the sign-in token in KWallet (via its Secret Service API)')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('a65f7854cb7638e6f0113b0a9e6be09a7cb10e538118bb1b99a65958c2b7ee75')
+sha256sums=('f101ee0c44b268bce61bf8451cf1a172245682cfa1206fc3883b5209b44d8fc7')
 
 build() {
   cd "$_repo-$pkgver"
