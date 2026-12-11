@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes.util
 import errno
 import fnmatch
@@ -48,8 +49,10 @@ from mfusepy import FUSE, FuseOSError, Operations  # noqa: E402
 
 from .auth import AuthError  # noqa: E402
 from .drive import (EXPORT_FORMATS, FOLDER_MIME, GOOGLE_APPS_PREFIX, SHORTCUT_MIME,  # noqa: E402
-                    DriveClient, DriveError, NotFound, OfflineError, parse_time_ns)
+                    UPLOAD_CHUNK, DriveClient, DriveError, NotFound, OfflineError,
+                    parse_time_ns)
 from .notify import notify  # noqa: E402
+from .pending import PendingUploads  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -82,6 +85,10 @@ LOCAL_ONLY_PATTERNS = (
 
 def is_local_only_name(name: str) -> bool:
     return any(fnmatch.fnmatchcase(name, pat) for pat in LOCAL_ONLY_PATTERNS)
+
+
+class ShuttingDown(Exception):
+    """An upload was interrupted because GuiDrive is stopping."""
 
 
 def is_trash_dir_name(name: str) -> bool:
@@ -221,7 +228,8 @@ def drive_title(display_name: str) -> str:
 class CacheEntry:
     """A sparse local copy of one file's content, filled chunk by chunk."""
 
-    def __init__(self, directory: Path, file_id: str, version: str, size: int):
+    def __init__(self, directory: Path, file_id: str, version: str, size: int,
+                 adopt: bool = False):
         self.file_id = file_id
         self.data_path = directory / f"{file_id}.data"
         self.meta_path = directory / f"{file_id}.json"
@@ -230,6 +238,17 @@ class CacheEntry:
         self.version = version
         self.size = size
         self.have: set[int] = set()
+        self.fd: int | None = None
+        self._fd_lock = threading.Lock()
+        self._fd_users = 0
+        self._closing = False
+        self._discarded = False
+        if adopt:
+            # Local content not uploaded yet: the file is the truth, never reset it.
+            self.fd = os.open(self.data_path, os.O_RDWR)
+            self.size = os.fstat(self.fd).st_size
+            self.have = set(range(self.chunk_count()))
+            return
         try:
             meta = json.loads(self.meta_path.read_text())
             if meta.get("version") == version and meta.get("size") == size and self.data_path.exists():
@@ -290,7 +309,8 @@ class CacheEntry:
                 if len(data) != end - start + 1:
                     raise DriveError(f"short read for {self.file_id}: got {len(data)} bytes, "
                                      f"expected {end - start + 1}")
-                os.pwrite(self.fd, data, start)
+                with self._using_fd() as fd:
+                    os.pwrite(fd, data, start)
                 with self.lock:
                     self.have.add(idx)
                     self._save_meta()
@@ -301,16 +321,19 @@ class CacheEntry:
             return
 
     def read(self, offset: int, size: int) -> bytes:
-        return os.pread(self.fd, size, offset)
+        with self._using_fd() as fd:
+            return os.pread(fd, size, offset)
 
     def write(self, data: bytes, offset: int) -> None:
-        os.pwrite(self.fd, data, offset)
+        with self._using_fd() as fd:
+            os.pwrite(fd, data, offset)
         with self.lock:
             self.size = max(self.size, offset + len(data))
             self.have = set(range(self.chunk_count()))
 
     def truncate(self, length: int) -> None:
-        os.ftruncate(self.fd, length)
+        with self._using_fd() as fd:
+            os.ftruncate(fd, length)
         with self.lock:
             self.size = length
             self.have = set(range(self.chunk_count()))
@@ -334,11 +357,36 @@ class CacheEntry:
             self.have = set(range(self.chunk_count()))
             self._save_meta()
 
-    def close(self) -> None:
+    @contextlib.contextmanager
+    def _using_fd(self):
+        """The open descriptor; close() waits for its last user, so a descriptor number
+        can never be closed (and reused for another file) in the middle of a read or write."""
+        with self._fd_lock:
+            if self._discarded:
+                raise OSError(errno.ESTALE, "cached file was replaced", str(self.data_path))
+            if self.fd is None:
+                self.fd = os.open(self.data_path, os.O_RDWR)
+            self._closing = False
+            self._fd_users += 1
+            fd = self.fd
         try:
+            yield fd
+        finally:
+            with self._fd_lock:
+                self._fd_users -= 1
+                self._close_if_unused()
+
+    def _close_if_unused(self) -> None:
+        if self._closing and not self._fd_users and self.fd is not None:
             os.close(self.fd)
-        except OSError:
-            pass
+            self.fd = None
+
+    def close(self, discard: bool = False) -> None:
+        """Release the descriptor; it reopens on the next use unless `discard` is set."""
+        with self._fd_lock:
+            self._closing = True
+            self._discarded = self._discarded or discard
+            self._close_if_unused()
 
 
 class ContentCache:
@@ -361,8 +409,17 @@ class ContentCache:
             if entry is not None and entry.version == version:
                 return entry
             if entry is not None:
-                entry.close()
+                entry.close(discard=True)
             entry = self._entries[file_id] = CacheEntry(self.dir, file_id, version, size)
+            return entry
+
+    def reopen_local(self, file_id: str, version: str) -> CacheEntry:
+        """Reopen content that only exists here; raises FileNotFoundError if it is gone."""
+        with self._lock:
+            entry = self._entries.get(file_id)
+            if entry is None:
+                entry = self._entries[file_id] = CacheEntry(self.dir, file_id, version, 0,
+                                                            adopt=True)
             return entry
 
     def forget(self, file_id: str) -> None:
@@ -394,10 +451,14 @@ class ContentCache:
     def rekey(self, old_id: str, new_id: str) -> None:
         with self._lock:
             entry = self._entries.pop(old_id, None)
-            if entry is None:
-                return
             new_data = self.dir / f"{new_id}.data"
             new_meta = self.dir / f"{new_id}.json"
+            if entry is None:  # not open at the moment: only rename the files
+                for src, dst in ((self.dir / f"{old_id}.data", new_data),
+                                 (self.dir / f"{old_id}.json", new_meta)):
+                    if src.exists():
+                        os.replace(src, dst)
+                return
             os.replace(entry.data_path, new_data)  # the open fd follows the inode
             entry.meta_path.unlink(missing_ok=True)
             entry.file_id, entry.data_path, entry.meta_path = new_id, new_data, new_meta
@@ -408,12 +469,19 @@ class ContentCache:
         with self._lock:
             entry = self._entries.pop(file_id, None)
         if entry:
-            entry.close()
+            entry.close(discard=True)
         for suffix in (".data", ".json"):
             (self.dir / f"{file_id}{suffix}").unlink(missing_ok=True)
 
-    def evict(self, protected: set[str]) -> None:
-        """Delete least-recently-opened cached files until under the size limit."""
+    def evict(self, protected: set[str], drop=None) -> None:
+        """Delete least-recently-opened cached files until under the size limit.
+
+        `protected` may be out of date by the time a file's turn comes, so `drop(file_id)`
+        has the last word: it deletes the file and returns True, or refuses."""
+        if drop is None:
+            def drop(file_id: str) -> bool:
+                self.drop(file_id)
+                return True
         now = time.monotonic()
         if now - self._last_evict < 30:
             return
@@ -435,8 +503,8 @@ class ContentCache:
                 break
             if file_id in protected or file_id.startswith("local-"):
                 continue
-            self.drop(file_id)
-            total -= used
+            if drop(file_id):
+                total -= used
         log.info("cache evicted down to %.1f MiB", total / 2**20)
 
 
@@ -603,6 +671,10 @@ class DriveFS(Operations):
         self._export_locks: dict[str, threading.Lock] = defaultdict(threading.Lock)
         self._upload_lock: dict[str, threading.Lock] = defaultdict(threading.Lock)
         self.cache = ContentCache(cache_dir, cache_max_bytes)
+        self.pending = PendingUploads(cache_dir)
+        self._recovered: dict[str, set[str]] = defaultdict(set)  # folder id -> file ids
+        self._last_failure_notice = float("-inf")
+        self._in_use: Counter[str] = Counter()  # files being worked on without a handle
         self.status = Status(status_path, client)
         self.uid, self.gid = os.getuid(), os.getgid()
         self._prefetch = ThreadPoolExecutor(max_workers=4, thread_name_prefix="prefetch")
@@ -637,6 +709,60 @@ class DriveFS(Operations):
             root.name = ""
             self.root_id = root.id
             self.nodes[root.id] = root
+        self._resume: list[Node] = self._recover_pending()
+
+    # -- uploads that outlive this process -----------------------------------
+
+    def _account(self) -> str:
+        return getattr(getattr(self.client, "creds", None), "email", "") or ""
+
+    def _record_pending(self, node: Node) -> None:
+        """Write down that `node` still has to be uploaded (see pending.py)."""
+        with self.tree_lock:
+            if node.local_only or node.unlinked:
+                return
+            parent = self.nodes.get(node.parent or "")
+            self.pending.save(node.id, {
+                "account": self._account(), "unborn": node.unborn, "title": node.title,
+                "name": node.name, "mime": node.mime, "meta": node.meta,
+                "mtime": node.pending_mtime, "base_revision": node.base_revision,
+                "parent": parent and {"id": parent.id, "drive_id": parent.drive_id,
+                                      "meta": parent.meta},
+            })
+
+    def _recover_pending(self) -> list[Node]:
+        """Rebuild files an earlier run did not finish uploading. Needs no network."""
+        out = []
+        for fid, rec in self.pending.load().items():
+            if rec.get("account", "") != self._account():
+                log.warning("keeping %s for the account it belongs to", rec.get("title"))
+                continue
+            data = self.cache.dir / f"{fid}.data"
+            if not data.exists():
+                log.error("cannot resume upload of %s: its data is gone", rec.get("title"))
+                self.pending.remove(fid)
+                continue
+            if rec["unborn"]:
+                node = self._new_unborn(fid, rec["title"], rec["mime"])
+            else:
+                node = self._new_node(rec["meta"])
+                node.title = rec["title"]
+                node.dirty = True
+            node.name = rec["name"]
+            node.base_revision = rec["base_revision"]
+            node.pending_mtime = rec["mtime"]
+            node.local_size = data.stat().st_size
+            p = rec.get("parent")
+            if p and p["id"] not in self.nodes and p["meta"]:
+                folder = self.nodes[p["id"]] = self._new_node(p["meta"])
+                folder.drive_id = p["drive_id"]
+            node.parent = p["id"] if p and p["id"] in self.nodes else self.root_id
+            self.nodes[fid] = node
+            self._recovered[node.parent].add(fid)
+            out.append(node)
+        if out:
+            log.info("resuming %d uploads left from an earlier run", len(out))
+        return out
 
     def _new_node(self, meta: dict, **kwargs) -> Node:
         return Node(meta, self.formats, **kwargs)
@@ -649,6 +775,9 @@ class DriveFS(Operations):
         threading.Thread(target=self._pin_loop, name="pins", daemon=True).start()
         threading.Thread(target=self._tree_save_loop, name="tree-save", daemon=True).start()
         threading.Thread(target=self._id_loop, name="file-ids", daemon=True).start()
+        for node in self._resume:
+            self._upload_in_background(node)
+        self._resume = []
 
     def destroy(self, path):
         self._stop.set()
@@ -656,13 +785,27 @@ class DriveFS(Operations):
         self._uploads.shutdown(wait=False, cancel_futures=True)
         self._id_wake.set()
         self._meta_ops.shutdown(wait=True)  # apply queued renames/moves before leaving
-        # Last-chance upload of anything still dirty.
-        for node in list(self.nodes.values()):
-            if node.dirty and not node.local_only:
-                try:
-                    self._upload(node)
-                except Exception as e:
-                    log.error("could not upload %s on unmount: %s", node.title, e)
+        # Finish a few small uploads. The session may kill us within seconds, so the rest
+        # stays recorded on disk and continues at the next start.
+        deadline = time.monotonic() + self.SHUTDOWN_UPLOAD_TIME
+        waiting = [n for n in list(self.nodes.values()) if n.dirty and not n.local_only]
+        for node in waiting:
+            try:
+                self._record_pending(node)
+            except OSError as e:
+                log.error("could not record %s for later upload: %s", node.title, e)
+        for node in waiting:
+            if time.monotonic() > deadline or not self.client.online:
+                break
+            if (node.local_size or 0) > UPLOAD_CHUNK or self._upload_lock[node.id].locked():
+                continue
+            try:
+                self._upload(node)
+            except Exception as e:
+                log.warning("%s will be uploaded next time: %s", node.title, e)
+        left = len(self.pending.ids)
+        if left:
+            log.info("%d uploads will continue at the next start", left)
         self._save_tree()
         self.status.clear_file()
 
@@ -703,8 +846,11 @@ class DriveFS(Operations):
             with self.tree_lock:
                 # Keep local items Drive does not list (temp files, eventual consistency).
                 seen = {n.id for n in fresh}
-                for cid in (d.children or {}).values():
+                kept = set((d.children or {}).values()) | self._recovered.pop(d.id, set())
+                for cid in kept:
                     child = self.nodes.get(cid)
+                    if child and child.parent not in (None, d.id):
+                        continue  # moved elsewhere meanwhile
                     if child and cid not in seen and not child.virtual and (
                             child.local_only or child.dirty or child.writers or child.unborn
                             or child.pending_ops):
@@ -878,6 +1024,7 @@ class DriveFS(Operations):
     def _forget(self, node: Node) -> None:
         """Remove a deleted node; keep its data while it is still open (POSIX semantics)."""
         self._detach(node)
+        self.pending.remove(node.id)
         if self._open_handles(node):
             node.unlinked = True
             return
@@ -903,6 +1050,7 @@ class DriveFS(Operations):
                 # which trashes the file when it finishes.
                 self._detach(node)
                 node.unlinked = True
+                self.pending.remove(node.id)
             else:  # never reached Drive: nothing to do there
                 self._forget(node)
             return
@@ -998,9 +1146,7 @@ class DriveFS(Operations):
 
     def _entry(self, node: Node) -> CacheEntry:
         if node.is_local:
-            entry = self.cache.peek(node.id)
-            if entry is not None:
-                return entry
+            return self.cache.reopen_local(node.id, node.version)
         return self.cache.get(node.id, node.version, node.size)
 
     def _fetcher(self, node: Node):
@@ -1074,7 +1220,11 @@ class DriveFS(Operations):
                 if base and self._has_conflict(node, base):
                     self._save_conflicted_copy(node, entry)
                     return
-                progress = lambda sent, size: self.status.set_upload(node.id, title, sent, size)  # noqa: E731
+
+                def progress(sent: int, size: int) -> None:
+                    self.status.set_upload(node.id, title, sent, size)
+                    if sent < size and self._stop.is_set():
+                        raise ShuttingDown("continues at the next start")
                 if unborn:
                     meta = self.client.upload_new(node.id, title, parent.drive_id, node.mime,
                                                   str(entry.data_path), modified_ns=mtime,
@@ -1089,6 +1239,7 @@ class DriveFS(Operations):
             finally:
                 self.status.end_upload(node.id)
             with self.tree_lock:
+                entry = self.cache.peek(node.id) or entry  # may have been reopened meanwhile
                 node.unborn = False
                 wanted_title = node.title  # may have been renamed during the upload
                 node.update(meta)
@@ -1101,6 +1252,7 @@ class DriveFS(Operations):
                     entry.mark_version(node.version, node.size)
                     if not node.writers:
                         node.local_size = None
+                    self.pending.remove(node.id)
             log.info("uploaded %s (%d bytes)", node.title, node.size)
             if unborn:
                 self._after_first_upload(node, title, parent)
@@ -1129,6 +1281,8 @@ class DriveFS(Operations):
             node.update(remote)
             node.base_revision = node.revision
             node.pending_mtime = None
+            if not node.dirty:
+                self.pending.remove(node.id)
             if not node.writers:
                 node.local_size = None
                 self.cache.drop(node.id)
@@ -1165,27 +1319,104 @@ class DriveFS(Operations):
                 if not (node.dirty or node.writers):
                     node.update(meta)
 
-    def _upload_with_retry(self, node: Node, attempt: int = 0) -> None:
-        try:
-            self._upload(node)
-        except Exception as e:
-            delay = min(30 * 2 ** attempt, 900)
-            log.error("upload of %s failed (%s); retrying in %ds", node.title, e, delay)
-            with self.status.lock:
-                first = node.id not in self.status.failed
-                self.status.failed[node.id] = (node.title, str(e))
-            if first:
-                notify(f"Couldn’t upload “{node.title}”",
-                       "GuiDrive will keep retrying. Your changes are safe on this computer.")
-            if not self._stop.is_set():
-                t = threading.Timer(delay, self._upload_with_retry, (node, attempt + 1))
-                t.daemon = True
-                t.start()
-        else:
-            with self.status.lock:
-                self.status.failed.pop(node.id, None)
+    SHUTDOWN_UPLOAD_TIME = 5  # seconds
+    OFFLINE_RETRY = 15
+    FAILURE_NOTICE_INTERVAL = 600
 
-    def _upload_in_background(self, node: Node) -> None:
+    def _upload_with_retry(self, node: Node, attempt: int = 0) -> None:
+        while not self._stop.is_set():
+            try:
+                self._upload(node)
+            except OfflineError:
+                # Not this file's fault: wait for the connection instead of reporting
+                # (and rescheduling) every waiting file.
+                self._stop.wait(self.OFFLINE_RETRY)
+                continue
+            except ShuttingDown:
+                return
+            except Exception as e:
+                if isinstance(e, NotFound) and self._rescue_from_deleted_folder(node):
+                    continue
+                self._upload_failed(node, e, attempt)
+            else:
+                with self.status.lock:
+                    self.status.failed.pop(node.id, None)
+            finally:
+                self._close_if_idle(node)
+            return
+
+    def _upload_failed(self, node: Node, e: Exception, attempt: int) -> None:
+        if self._stop.is_set():
+            return
+        delay = min(30 * 2 ** attempt, 900)
+        log.error("upload of %s failed (%s); retrying in %ds", node.title, e, delay)
+        now = time.monotonic()
+        with self.status.lock:
+            self.status.failed[node.id] = (node.title, str(e))
+            count = len(self.status.failed)
+            tell = now - self._last_failure_notice > self.FAILURE_NOTICE_INTERVAL
+            if tell:
+                self._last_failure_notice = now
+        if tell:  # one notice for a whole batch, not one per file
+            what = f"“{node.title}”" if count == 1 else f"{count} files"
+            notify(f"Couldn’t upload {what}",
+                   "GuiDrive will keep retrying. Your changes are safe on this computer.")
+        t = threading.Timer(delay, self._upload_in_background, (node, attempt + 1))
+        t.daemon = True
+        t.start()
+
+    def _rescue_from_deleted_folder(self, node: Node) -> bool:
+        """A new file's folder was deleted on Drive: upload it to the top folder instead."""
+        parent = self.nodes.get(node.parent or "")
+        if not node.unborn or parent is None or parent.id == self.root_id:
+            return False
+        try:
+            if not self.client.get(parent.drive_id).get("trashed"):
+                return False
+        except NotFound:
+            pass
+        except Exception:
+            return False
+        root = self.nodes[self.root_id]
+        log.warning("folder of %s no longer exists; uploading it to the top folder", node.title)
+        self._detach(node)
+        name = node.name
+        if self._lookup(root, name) is not None:
+            name = f"{node.id[:8]} {name}"
+        self._attach(root, name, node)
+        self._recovered[root.id].add(node.id)
+        self._record_pending(node)
+        return True
+
+    @contextlib.contextmanager
+    def _using(self, *nodes: Node):
+        """Keep these files' cache entries in place while working on them."""
+        ids = [n.id for n in nodes]
+        with self.tree_lock:
+            self._in_use.update(ids)
+        try:
+            yield
+        finally:
+            with self.tree_lock:
+                self._in_use.subtract(ids)
+                for i in ids:
+                    if self._in_use[i] <= 0:
+                        del self._in_use[i]
+
+    def _close_if_idle(self, node: Node) -> None:
+        """Close the cache file of a file nobody has open; it is reopened when needed.
+
+        Thousands of files can be waiting for upload, so they must not stay open."""
+        with self.tree_lock:
+            if not node.writers and not self._in_use[node.id] and not any(h.node_id == node.id for h in self.handles.values()):
+                self.cache.forget(node.id)
+
+    def _upload_in_background(self, node: Node, attempt: int = 0) -> None:
+        if node.dirty:
+            try:
+                self._record_pending(node)
+            except OSError as e:
+                log.error("could not record %s as waiting for upload: %s", node.title, e)
         with self.status.lock:
             if node.id in self.status.queued:
                 return  # already waiting; it uploads the latest content anyway
@@ -1194,11 +1425,11 @@ class DriveFS(Operations):
         def run() -> None:
             with self.status.lock:
                 self.status.queued.discard(node.id)
-            self._upload_with_retry(node)
+            self._upload_with_retry(node, attempt)
         try:
             self._uploads.submit(run)
-        except RuntimeError:  # shutting down: upload now
-            run()
+        except RuntimeError:  # shutting down: recorded, continues at the next start
+            pass
 
     # -- stat ----------------------------------------------------------------
 
@@ -1320,19 +1551,25 @@ class DriveFS(Operations):
         if writable:
             if node.read_only:
                 raise FuseOSError(errno.EACCES)
-            self._make_local(node, truncate=bool(flags & os.O_TRUNC))
-            with self.tree_lock:
-                if flags & os.O_TRUNC:
-                    node.dirty = True
-                node.writers += 1
+            with self._using(node):
+                self._make_local(node, truncate=bool(flags & os.O_TRUNC))
+                with self.tree_lock:
+                    if flags & os.O_TRUNC:
+                        node.dirty = True
+                    node.writers += 1
+                    fi.fh = self._new_handle(node, True)
+            return 0
         elif node.export:
             self._ensure_export(node)
             fi.direct_io = 1  # size is only known after exporting
+        fi.fh = self._new_handle(node, writable)
+        return 0
+
+    def _new_handle(self, node: Node, writable: bool) -> int:
         fh = next(self._fh)
         with self.tree_lock:
             self.handles[fh] = Handle(node.id, writable)
-        fi.fh = fh
-        return 0
+        return fh
 
     @_translate_errors
     def read(self, path, size, offset, fi):
@@ -1390,15 +1627,29 @@ class DriveFS(Operations):
             return 0
         if upload:
             self._upload_in_background(node)
-        elif not (node.is_local or node.dirty or node.writers) and not self._open_handles(node):
-            self.cache.forget(node.id)  # keep the data, release the file descriptor
-        self.cache.evict(self._protected_ids())
+        self._close_if_idle(node)
+        self.cache.evict(self._protected_ids(), self._drop_if_unused)
         return 0
 
     def _protected_ids(self) -> set[str]:
         with self.tree_lock:
             busy = {n.id for n in self.nodes.values() if n.writers or n.dirty or n.is_local}
-        return busy | self.pinned_ids
+        return busy | self.pinned_ids | set(self.pending.ids)
+
+    def _drop_if_unused(self, file_id: str) -> bool:
+        """Delete a cached file unless it is in use or Drive doesn't have it yet.
+
+        Files keep arriving while the cache is cleaned up. Checking and deleting under
+        tree_lock means a file created meanwhile is either seen here or created after."""
+        with self.tree_lock:
+            node = self.nodes.get(file_id)
+            if node is not None and (node.writers or node.dirty or node.is_local
+                                     or self._in_use[file_id] or self._open_handles(node)):
+                return False
+            if file_id in self.pinned_ids or file_id in self.pending.ids:
+                return False
+            self.cache.drop(file_id)
+            return True
 
     @_translate_errors
     def fsync(self, path, datasync, fi):
@@ -1425,14 +1676,15 @@ class DriveFS(Operations):
         else:
             node = self._new_node(self.client.create(drive_title(name), parent.drive_id, mime))
             node.base_revision = node.revision
-        self._attach(parent, name, node)
-        entry = self.cache.get(node.id, node.version, 0)
-        entry.truncate(0)
-        with self.tree_lock:
-            node.local_size = 0
-            node.writers += 1
-            fh = next(self._fh)
-            self.handles[fh] = Handle(node.id, True)
+        with self._using(node):
+            entry = self.cache.get(node.id, node.version, 0)
+            entry.truncate(0)
+            self._attach(parent, name, node)
+            with self.tree_lock:
+                node.local_size = 0
+                node.writers += 1
+                fh = next(self._fh)
+                self.handles[fh] = Handle(node.id, True)
         fi.fh = fh
         return 0
 
@@ -1462,14 +1714,15 @@ class DriveFS(Operations):
             raise FuseOSError(errno.EISDIR)
         if node.read_only:
             raise FuseOSError(errno.EACCES)
-        entry = self._make_local(node, truncate=(length == 0))
-        entry.truncate(length)
-        with self.tree_lock:
-            node.local_size = length
-            node.dirty = True
-            open_for_write = node.writers > 0
+        with self._using(node):
+            entry = self._make_local(node, truncate=(length == 0))
+            entry.truncate(length)
+            with self.tree_lock:
+                node.local_size = length
+                node.dirty = True
+                open_for_write = node.writers > 0
         if not open_for_write:
-            self._upload(node)
+            self._upload_in_background(node)
         return 0
 
     @_translate_errors
@@ -1569,7 +1822,10 @@ class DriveFS(Operations):
                 node.title = drive_title(new_name)
                 if to_local_name and node.unborn:  # e.g. renamed to "x.part": keep it local
                     node.unborn, node.local_only = False, True
+                    self.pending.remove(node.id)
             self._attach(new_parent, new_name, node)
+            if node.id in self.pending.ids:
+                self._record_pending(node)
             return 0
 
         if node.local_only:
@@ -1715,6 +1971,10 @@ class DriveFS(Operations):
         return 0
 
     def _replace_content(self, src: Node, dst: Node) -> None:
+        with self._using(src, dst):
+            self._replace_content_locked(src, dst)
+
+    def _replace_content_locked(self, src: Node, dst: Node) -> None:
         src_entry = self._make_local(src)
         dst_entry = self._make_local(dst, truncate=True)
         dst_entry.copy_from(src_entry)
@@ -1779,6 +2039,8 @@ class DriveFS(Operations):
                     or self._upload_lock[node.id].locked())
             if busy:
                 node.pending_mtime = mtime
+                if node.id in self.pending.ids:
+                    self._record_pending(node)
         if not busy:
             meta = self.client.update(node.id, modified_ns=mtime)
             with self.tree_lock:
@@ -1876,10 +2138,9 @@ class DriveFS(Operations):
         if node.is_native:
             self._ensure_export(node)
         else:
-            entry = self.cache.get(node.id, node.version, node.size)
-            entry.ensure_all(self._fetcher(node))
-            if not (node.is_local or node.writers or self._open_handles(node)):
-                self.cache.forget(node.id)
+            with self._using(node):
+                self._entry(node).ensure_all(self._fetcher(node))
+            self._close_if_idle(node)
         self._pin_done[node.id] = node.version
 
     # -- saved folder structure (for starting offline) -------------------------
@@ -1970,5 +2231,10 @@ def run(ops: DriveFS, mountpoint: str, debug: bool = False, **options) -> str:
 
 
 def clear_cache(cache_dir: Path) -> None:
-    shutil.rmtree(cache_dir / "content", ignore_errors=True)
+    waiting = PendingUploads(cache_dir).ids  # not on Drive yet: never delete these
+    content = cache_dir / "content"
+    if content.is_dir():
+        for p in content.iterdir():
+            if p.stem not in waiting:
+                p.unlink(missing_ok=True)
     shutil.rmtree(cache_dir / "exports", ignore_errors=True)

@@ -12,7 +12,7 @@ ISSUES_URL = "https://github.com/IAmCainey/GuiDrive/issues"
 # Keyring entries keep the original id so existing sign-ins keep working.
 KEYRING_ID = "io.github.guidrive.GuiDrive"
 APP_NAME = "GuiDrive"
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 
 # OAuth client that ships with the app (see oauth_client.py). Users can override
 # it with their own client from the GUI or with GUIDRIVE_CLIENT_ID / _SECRET.

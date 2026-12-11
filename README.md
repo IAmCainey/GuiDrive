@@ -14,7 +14,8 @@ Drive appears at `~/GoogleDrive` in every file manager, editor and terminal.
 * **Fast copying and moving.** New files, renames and moves happen on your computer
   instantly. Uploads and changes reach Google Drive in the background, in order,
   so copying a folder of hundreds of files finishes at disk speed. The tray icon shows
-  what is still on its way.
+  what is still on its way. Files still waiting are recorded on disk, so after a logout,
+  crash or power cut the uploads continue at the next start.
 * **Stays in sync.** Changes made on other devices appear within about 30 s,
   through the Drive changes feed.
 * **Shared with me and Shared drives** appear as folders at the top level ("Shared drives" only if your account has any). You can turn them off.

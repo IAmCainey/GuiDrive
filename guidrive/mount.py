@@ -6,6 +6,7 @@ import argparse
 import logging
 import logging.handlers
 import os
+import resource
 import sys
 import time
 from pathlib import Path
@@ -29,6 +30,17 @@ def _setup_logging(debug: bool) -> None:
     logging.getLogger("urllib3").setLevel(logging.WARNING)
 
 
+def _raise_open_file_limit() -> None:
+    """The usual soft limit (1024) is low for a filesystem with many programs using it."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = 65536 if hard == resource.RLIM_INFINITY else min(65536, hard)
+    if soft != resource.RLIM_INFINITY and soft < want:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+        except (OSError, ValueError) as e:
+            logging.getLogger("guidrive").warning("could not raise the open-file limit: %s", e)
+
+
 LOGIN_KEYRING_WAIT = 300  # seconds
 
 
@@ -45,6 +57,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     _setup_logging(args.debug)
     log = logging.getLogger("guidrive")
+    _raise_open_file_limit()
 
     mountpoint = Path(os.path.expanduser(args.mountpoint))
     if is_mounted(mountpoint):
